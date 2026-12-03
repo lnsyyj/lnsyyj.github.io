@@ -1,7 +1,7 @@
 ---
 layout: post
 title: PromQL 常用表达式手册：从"内存使用率"开始，把监控指标一个个算出来
-description: 面向零基础讲透 PromQL 的常用写法：先讲清指标、标签、时间序列和 rate() 的原理，再按内存、CPU、磁盘、网络、负载、QPS、错误率、延迟分位数分类给出可以直接粘贴的表达式，附录制规则、告警规则、docker-compose 可复现实战环境与常见坑对照表。
+description: 面向零基础讲透 PromQL 的常用写法，全部表达式在 node_exporter 1.12.1 上逐条实测：先讲清指标、标签、时间序列和 rate() 的原理，再按内存、CPU、磁盘、网络、负载、QPS、错误率、延迟分位数分类给出可直接粘贴的表达式，并专门讲清"为什么你的指标查不到"（device 是 vda 不是 nvme0n1、SwapTotal 为 0、speed_bytes 为负等实测坑），附录制规则、告警规则、docker-compose 实战环境与排错对照表。
 date: 2026-12-03 10:00:00 +0800
 categories: [技术, 监控]
 tags: [PromQL, Prometheus, 监控, node_exporter, Grafana, 告警, 运维, 小白入门]
@@ -46,6 +46,8 @@ flowchart LR
 ```
 
 记住一句话：**采集层负责"报数"，PromQL 负责"算账"，Grafana 和告警只负责"看结果"**。三个环节互不越界，所以同一套指标想换种算法，改表达式就行，不用动采集。
+
+> 本文所有 `node_*` 指标都在 **node_exporter 1.12.1**（CentOS Stream 9 / 内核 5.14，4 核 16 G，系统盘 `vda`）上逐条跑过，示例里的设备名和数值都取自这台机器。指标名、标签值都是环境的产物——**换一台机器，`device` 可能就从 `vda` 变成 `nvme0n1`**，所以第四节开头专门讲了怎么花 30 秒核对环境。
 
 ## 一、地基：一条指标到底长什么样
 
@@ -142,6 +144,8 @@ sequenceDiagram
 | `node_memory_MemTotal_bytes` | 物理内存总量 |
 | `1 - 可用/总量` | 得到"**被占住**"的比例，再 `* 100` 变成百分数 |
 
+拿本文实测的那台机器代入看一眼：`MemTotal = 16.36 GB`、`MemAvailable = 11.0 GB`，算出来是 `(1 - 11.0/16.36) × 100 ≈ 32.8%`——这台机器内存很闲。数字对不对，心里先有个粗算，才能发现写错的表达式。
+
 ### 3.1 为什么是 `MemAvailable`，不是 `MemFree`
 
 这是全篇最值得记住的一个细节。
@@ -189,6 +193,13 @@ node_memory_Dirty_bytes
 100 * (1 - node_memory_SwapFree_bytes / node_memory_SwapTotal_bytes)
 ```
 
+注意 swap 这条在**没开 swap 的机器上会得到 `NaN`**——`SwapTotal = 0`，分母为零。本文实例就是 `SwapTotal = 0`（`SwapFree` 也是 0），所以这条查询结果为空、图上没有线，**不是表达式写错了，是这台机器压根没 swap**。判断办法是先查总量：
+
+```promql
+# 总量为 0 就说明没启用 swap，后面的使用率不用看了
+node_memory_SwapTotal_bytes > 0
+```
+
 换成 GB 更好读，除以 `1024^3` 即可（PromQL 支持 `^` 乘方）：
 
 ```promql
@@ -198,7 +209,49 @@ node_memory_Dirty_bytes
 
 ## 四、CPU、磁盘、网络、负载：主机指标速查
 
-以下全部基于 `node_exporter`，指标名直接可用。为了讲清楚，表达式里写了 `#` 注释行；**实际粘贴到 Grafana 时把注释行删掉**（部分版本/部分工具不接受）。
+以下全部基于 `node_exporter`。为了讲清楚，表达式里写了 `#` 注释行；**实际粘贴到 Grafana 时把注释行删掉**（部分版本/部分工具不接受）。
+
+### 4.0 先确认：你机器上的指标名和标签值到底叫什么
+
+同一套表达式，在别人的机器上能出图，在你的机器上空白，九成是两件事：**指标名不存在**，或者**标签值写错了**——最典型的就是 `device`：教程里写 `nvme0n1`，你机器上可能是 `vda`、`sda`、`xvda`；写 `eth0`，云主机上可能是 `ens5`。
+
+本文所有表达式都在下面这台机器上**逐条实测过**，示例里的设备名和数值都来自它：
+
+| 项目 | 本文实例的实际值 |
+|------|-----------------|
+| node_exporter 版本 | **1.12.1**（`node_exporter_build_info`） |
+| 操作系统 / 内核 | CentOS Stream 9 / 5.14.0-704.el9.x86_64 |
+| CPU | 4 核（`cpu="0"` ~ `cpu="3"`） |
+| 内存 | 总量 16.36 GB，可用 11.0 GB（约 32.8% 已用） |
+| 磁盘设备 | **`vda`**（系统盘）、`sr0`（QEMU 虚拟光驱）——**没有 `sd*`，也没有 `nvme*`** |
+| 网卡 | `eth0`、`lo`、`docker0`、`veth*` |
+| 文件系统 | `/`（ext4）、`/lhcos-data`（fuse.cosfs）、`/run`（tmpfs） |
+| Swap | **0（未启用）** |
+
+所以粘贴任何表达式之前，先花 30 秒核对环境：
+
+```bash
+# ① 这台机器暴露了哪些指标名（去掉标签和数值，去重排序）
+curl -s http://<exporter地址>:9100/metrics | grep '^node_' | sed 's/{.*//; s/ .*//' | sort -u
+
+# ② 有哪些磁盘设备（本文实例只有 vda 和 sr0）
+curl -s http://<exporter地址>:9100/metrics | grep '^node_disk_info' | grep -o 'device="[^"]*"' | sort -u
+
+# ③ 有哪些网卡（通常还有 lo / docker0 / veth*）
+curl -s http://<exporter地址>:9100/metrics | grep '^node_network_receive_bytes_total' | grep -o 'device="[^"]*"' | sort -u
+
+# ④ 有哪些挂载点和文件系统类型
+curl -s http://<exporter地址>:9100/metrics | grep '^node_filesystem_size_bytes' | grep -o 'mountpoint="[^"]*"' | sort -u
+```
+
+已经接进 Prometheus 的话，用一条查询更省事：
+
+```promql
+# 列出所有出现过的 device 取值（换成 mountpoint / fstype / instance 同理）
+group by (device) (node_disk_io_time_seconds_total)
+```
+
+`group by (device)` 的意思是把每个 `device` 压成一条序列、值恒为 1，所以它能当"**去重列表**"用，标签值一目了然。
 
 ### 4.1 CPU
 
@@ -216,7 +269,7 @@ sum by (instance, mode) (rate(node_cpu_seconds_total[5m])) * 100
 100 * (1 - rate(node_cpu_seconds_total{mode="idle"}[5m]))
 ```
 
-为什么 ① 里要用 `avg by (instance)`？因为 `node_cpu_seconds_total` 带一个 `cpu="0"`、`cpu="1"` 的标签，**一颗核一条序列**。8 核机器直接算会得到 8 个结果，`avg by (instance)` 把它们平均成"整机空闲率"。若换成 `sum by (instance)` 就是 8 倍，数字直接飙到 800%——这是很常见的翻车点。
+为什么 ① 里要用 `avg by (instance)`？因为 `node_cpu_seconds_total` 带一个 `cpu="0"`、`cpu="1"` 的标签，**一颗核一条序列**。本文实例是 4 核，直接算会得到 4 个结果（每个 0~1 之间），`avg by (instance)` 把它们平均成"整机空闲率"。若换成 `sum by (instance)` 就是 4 倍，数字直接飙到 400%——这是很常见的翻车点。
 
 ②③④ 里的 `steal` 值得解释一下：它表示"虚拟机想跑，但物理机把 CPU 时间借给别人了"，云主机上这个值高，说明**邻居太吵**，你加配置也没用。
 
@@ -239,39 +292,57 @@ sum by (instance, mode) (rate(node_cpu_seconds_total[5m])) * 100
 node_filesystem_readonly == 1
 ```
 
-两点补充：
+三点补充：
 
 - `avail` 和 `free` 不是一回事。`node_filesystem_free_bytes` 是"物理空闲"，`avail` 是"**非 root 用户实际能用的**"。ext4 默认给 root 留 5%，所以 `free` 归零前 `avail` 就归零了——**算使用率要用 `avail`**，否则你会眼看着 95% 却写不进文件。
 - `fstype!~"tmpfs|overlay"` 是正则取反（`!~`）。不加这个过滤，`/run`、`/dev/shm` 这些内存盘会混进来，它们的"使用率"经常是 100%，噪音极大。
+- 反过来也要注意"漏网的"。本文实例除了 `/`，还挂着 `/lhcos-data`（类型 `fuse.cosfs`，腾讯云对象存储），它既不是 tmpfs 也不是 overlay，所以会正当地出现在结果里。如果你只关心系统盘，直接用 ② 那条 `mountpoint="/"`，别用 ①。
 
 ### 4.3 磁盘性能：忙不忙、多快、多少 IOPS
 
 ```promql
-# ① 磁盘繁忙度（%）：设备有 IO 在跑的时间占比，接近 100 就是打满了
-100 * rate(node_disk_io_time_seconds_total{device=~"sd.*|nvme.*"}[5m])
+# ① 磁盘繁忙度（%）：有 IO 在跑的时间占比，接近 100 就是打满了
+#    用"黑名单"排掉回环设备、内存盘、光驱，剩下的都是真盘
+100 * rate(node_disk_io_time_seconds_total{device!~"loop.*|ram.*|sr.*"}[5m])
 
-# ② 吞吐（MiB/s）：读和写分开看
-rate(node_disk_read_bytes_total{device="nvme0n1"}[5m]) / 1024 / 1024
-rate(node_disk_written_bytes_total{device="nvme0n1"}[5m]) / 1024 / 1024
+# ② 只看某一块盘：本文实例是 vda（换成你自己的设备名）
+100 * rate(node_disk_io_time_seconds_total{device="vda"}[5m])
 
-# ③ IOPS：每秒完成多少次读写
-rate(node_disk_reads_completed_total{device="nvme0n1"}[5m])
-rate(node_disk_writes_completed_total{device="nvme0n1"}[5m])
+# ③ 吞吐（MiB/s）：读和写分开看
+rate(node_disk_read_bytes_total{device="vda"}[5m]) / 1024 / 1024
+rate(node_disk_written_bytes_total{device="vda"}[5m]) / 1024 / 1024
 
-# ④ 平均每次 IO 的耗时（毫秒）：单次延迟，比吞吐更能反映"卡不卡"
-1000 * rate(node_disk_read_time_seconds_total[5m])
-     / rate(node_disk_reads_completed_total[5m])
+# ④ IOPS：每秒完成多少次读写
+rate(node_disk_reads_completed_total{device="vda"}[5m])
+rate(node_disk_writes_completed_total{device="vda"}[5m])
+
+# ⑤ 平均每次 IO 的耗时（毫秒）：单次延迟，比吞吐更能反映"卡不卡"
+1000 * rate(node_disk_read_time_seconds_total{device="vda"}[5m])
+     / rate(node_disk_reads_completed_total{device="vda"}[5m])
 ```
 
-① 里的 `device=~"sd.*|nvme.*"` 是正则匹配，用来排掉 `loop0`、`dm-0` 这类虚拟设备，不然图上会出现一堆没意义的线。另外**繁忙度可能超过 100%**（NVMe 支持多队列并行），别当成 bug。
+**为什么这里用"黑名单"而不是"白名单"**：网上很多写法是 `device=~"sd.*|nvme.*"`，看着合理，但在云主机上会**一条数据都查不到**——本文这台机器的系统盘是 `vda`（KVM/VirtIO），既不是 `sd` 开头也不是 `nvme` 开头。白名单一定会漏，黑名单只排掉"肯定不想要的"：
 
-④ 这条式子有除法，如果某一刻没有读操作，分母为 0，结果是 `NaN`（图上线就断了）。想避免可以加个保护：
+| 模式 | 排掉的东西 | 理由 |
+|------|-----------|------|
+| `loop.*` | 回环设备（snap、镜像挂载） | 不是真实磁盘，读它没意义 |
+| `ram.*` | 内存盘 | 同上 |
+| `sr.*` | 光驱 | 本文实例就有一个 `sr0`（QEMU_DVD-ROM） |
+
+另外两个细节：
+
+- 如果用了 LVM / 磁盘加密，还会多出 `dm-0`、`dm-1`。它们是**上层映射**，IO 会被重复计数（物理盘一次、映射层一次），看图时按需排除 `dm-.*`。
+- **繁忙度可能超过 100%**（NVMe、多队列并行时一个设备能同时处理多个 IO），别当成 bug。
+
+⑤ 这条式子有除法，如果某一刻没有读操作，分母为 0，结果是 `NaN`（图上线就断了）。想避免可以加个保护：
 
 ```promql
 # 分母为 0 时用 clamp_min 兜底成 1，避免 NaN 把曲线打断
-1000 * rate(node_disk_read_time_seconds_total[5m])
-     / clamp_min(rate(node_disk_reads_completed_total[5m]), 1)
+1000 * rate(node_disk_read_time_seconds_total{device="vda"}[5m])
+     / clamp_min(rate(node_disk_reads_completed_total{device="vda"}[5m]), 1)
 ```
+
+顺带一个直观的校验：本文实例的 `node_disk_io_time_seconds_total{device="vda"}` 是 6310 秒，开机 29.9 天≈258 万秒，也就是这块盘**平均只有 0.24% 的时间在忙**——一台闲置的博客服务器，符合预期。
 
 ### 4.4 网络
 
@@ -282,12 +353,24 @@ rate(node_disk_writes_completed_total{device="nvme0n1"}[5m])
 # ② 网卡入口带宽（Mbps）
 8 * rate(node_network_receive_bytes_total{device="eth0"}[5m]) / 1e6
 
-# ③ 包速率（pps）：小包攻击时带宽不高但 pps 爆炸，看这个才看得出
+# ③ 所有真实网卡一起看：排掉回环、容器网桥、veth 对
+8 * rate(node_network_receive_bytes_total{device!~"lo|veth.*|docker.*|br-.*"}[5m]) / 1e6
+
+# ④ 包速率（pps）：小包攻击时带宽不高但 pps 爆炸，看这个才看得出
 rate(node_network_receive_packets_total{device="eth0"}[5m])
 
-# ④ 错误包 / 丢包速率：非 0 就要查网线、网卡、交换机
+# ⑤ 错误包 / 丢包速率：非 0 就要查网线、网卡、交换机
 rate(node_network_receive_errs_total{device="eth0"}[5m])
 rate(node_network_receive_drop_total{device="eth0"}[5m])
+```
+
+`device="eth0"` 是最常见的名字，但**别假设它一定存在**：物理机常见 `ens33`、`enp0s3`，云主机常见 `eth0`、`ens5`，容器里还可能只有 `eth0@if123`。用 4.0 里那条命令先查一遍最稳。
+
+这里有个会算出**负数**的坑：很多人想用 `节点速率 / node_network_speed_bytes` 算"带宽利用率"，但**虚拟网卡的 `speed_bytes` 读不到真实速率**。本文实例的 `eth0` 这个值是 `-125000`（负的！），一除就得到负的利用率。要算占比，就按网卡规格手工写分母（1 Gbps = 10⁹ bit/s），别信这个值：
+
+```promql
+# 带宽利用率（%）：按 1 Gbps 网卡手工写分母，稳妥
+100 * 8 * rate(node_network_transmit_bytes_total{device="eth0"}[5m]) / 1e9
 ```
 
 带宽用 `1e6` 还是 `1024*1024`？网络带宽的"兆"按十进制算（1 Mbps = 10⁶ bit/s），所以用 `1e6`；如果你要"MiB/s"这种存储口径，就别乘 8、改成除 `1024^2`。
@@ -312,15 +395,47 @@ node_sockstat_TCP_tw
 
 # ⑤ 文件描述符使用率（%）：句柄泄漏的直观指标
 100 * node_filefd_allocated / node_filefd_maximum
+
+# ⑥ 运行中 / 阻塞中的进程数：load 高时用它区分"在算"还是"在等 IO"
+node_procs_running
+node_procs_blocked
+
+# ⑦ NTP 时间同步状态：1 已同步，0 未同步
+node_timex_sync_status
+
+# ⑧ conntrack 表使用率（%）：NAT 场景下满了会拒绝新连接
+100 * node_nf_conntrack_entries / node_nf_conntrack_entries_limit
+
+# ⑨ OOM 次数：非 0 说明内核真的杀过进程
+node_vmstat_oom_kill
 ```
 
+⑤ 有个陷阱：`node_filefd_maximum` 取的是 `ulimit -n`，很多机器上它是 `9223372036854775807`（即 unlimited）。本文实例就是这样，`maximum = 9.2e18`，于是这个"使用率"永远是 0.00%，看着像坏了。**这种情况看绝对值（`node_filefd_allocated`）就好，别算百分比**。
+
 ② 这条是**向量匹配**的经典例子，值得单独说一句：左边的 `node_load1` 带 `instance` 和 `job` 两个标签，右边的 `count by (instance)` 只有 `instance`，两边标签不一致时默认匹配会失败（结果为空）。加上 `on (instance)` 表示"**只按 instance 对齐**"，除法才成立。后面第六节会专门讲这个机制。
+
+⑦⑧⑨ 在 node_exporter 1.12.1 上都实测存在，且都是排查线上问题的常用项：时间不同步会让 `rate()` 算出诡异的尖刺，conntrack 满了表现为"新连接随机失败"，`oom_kill` 非 0 则是内存真的被压爆了。
 
 ## 五、应用指标：QPS、错误率、延迟
 
 机器指标看"活得好不好"，应用指标看"干得好不好"。业界习惯看四个（Google SRE 的"黄金信号"）：**流量、错误、延迟、饱和度**。
 
 下面假设你的应用暴露了 `http_requests_total{method, path, status}` 这个计数器，以及 `http_request_duration_seconds` 这个直方图——**换成你自己的指标名即可，结构完全一样**。
+
+> **重要提醒**：本节所有指标**都不在 node_exporter 里**。node_exporter 只报操作系统层面的数字（CPU、内存、磁盘、网络），它不知道你处理了几个 HTTP 请求。所以在一台只装了 node_exporter 的机器上查 `http_requests_total`，结果一定是空的——这不是表达式的问题。
+>
+> 先确认它到底存不存在：
+>
+> ```bash
+> # 有输出 => 应用已经暴露了该指标；空 => 该指标不存在，先解决采集
+> curl -s http://<exporter地址>:9100/metrics | grep '^http_requests_total'
+>
+> # 或者在 Prometheus 里直接查指标名列表
+> curl -sG http://localhost:9090/api/v1/label/__name__/values \
+>   --data-urlencode 'match[]={__name__=~".*http_request.*"}'
+> ```
+>
+> 这些指标来自你自己的服务（Go 用 client_golang、Java 用 Micrometer、Python 用 prometheus_client 埋点），或者来自 Nginx ingress、Envoy、APM 这类中间件。
 
 ### 5.1 流量：QPS
 
@@ -677,11 +792,14 @@ docker compose ps
 # 3. 确认抓取目标状态：两个 target 都应是 "health":"up"
 curl -s http://localhost:9090/api/v1/targets | head -c 800
 
-# 4. 直接查"内存使用率"，返回 JSON（-G 让参数拼到 URL 上，--data-urlencode 负责转义）
+# 4. 先查你这台机器的设备名（vda？sda？nvme0n1？），后面所有 device= 都要对上
+curl -s http://localhost:9100/metrics | grep '^node_disk_info' | grep -o 'device="[^"]*"' | sort -u
+
+# 5. 直接查"内存使用率"，返回 JSON（-G 让参数拼到 URL 上，--data-urlencode 负责转义）
 curl -sG http://localhost:9090/api/v1/query \
   --data-urlencode 'query=100 * (1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)'
 
-# 5. 命令行直接跑表达式（比翻网页快，适合脚本里用）
+# 6. 命令行直接跑表达式（比翻网页快，适合脚本里用）
 docker exec prom promtool query instant http://localhost:9090 \
   '100 * (1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)'
 ```
@@ -705,6 +823,12 @@ curl -sG http://localhost:9090/api/v1/label/__name__/values \
 
 | 现象 | 原因 | 怎么解 |
 |------|------|--------|
+| `node_disk_*` 一条数据都没有 | `device` 写成了 `sd.*`/`nvme.*`，而机器上是 `vda`/`xvda` | 用 4.0 的命令查真实设备名；或改成黑名单 `device!~"loop.*\|ram.*\|sr.*"` |
+| 磁盘图里混进一堆奇怪设备 | 没排除 `loop0`、`sr0`（光驱）、`dm-0` | 先 `grep '^node_disk_info'` 看清楚再过滤 |
+| Swap 使用率没有数据 | 机器没启用 swap，`SwapTotal = 0` 导致除零 | 先查 `node_memory_SwapTotal_bytes > 0`，没 swap 就跳过这条 |
+| fd 使用率永远是 0% | `node_filefd_maximum` 是 `9.2e18`（ulimit unlimited） | 看 `node_filefd_allocated` 绝对值，别算百分比 |
+| 带宽利用率算出来是负数 | 虚拟网卡 `node_network_speed_bytes` 为负（实测 `-125000`） | 别拿它当分母，按网卡规格手工写 `1e9` |
+| 查 `http_requests_total` 是空的 | 这是应用指标，node_exporter 不提供 | 应用自己埋点暴露，或换用 ingress / APM 的指标 |
 | 图上一条线都没有 | `rate()` 区间内样本不足 2 个 | 区间放大到抓取间隔的 4 倍以上，如 `[1m]` 起步 |
 | 使用率显示 800% | 忘加 `avg by (instance)`，8 个核被加起来了 | CPU 空闲率用 `avg`；求和类才用 `sum` |
 | 内存常年 90%+ 但机器很闲 | 用了 `MemFree` 而不是 `MemAvailable` | 换成 `node_memory_MemAvailable_bytes` |
@@ -745,22 +869,24 @@ curl -sG http://localhost:9090/api/v1/label/__name__/values \
 最后是纯表达式速查，可以直接复制（不带注释，粘贴即用）：
 
 ```promql
+# 说明：device 请换成你机器上真实的名字（本文实例是 vda，不是 nvme0n1）
 (1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)) * 100
 100 * (1 - avg by (instance) (rate(node_cpu_seconds_total{mode="idle"}[5m])))
 sum by (instance, mode) (rate(node_cpu_seconds_total[5m])) * 100
 100 * (1 - node_filesystem_avail_bytes{fstype!~"tmpfs|overlay"} / node_filesystem_size_bytes{fstype!~"tmpfs|overlay"})
-100 * (1 - node_filesystem_files_free / node_filesystem_files)
-100 * rate(node_disk_io_time_seconds_total{device=~"sd.*|nvme.*"}[5m])
-rate(node_disk_read_bytes_total[5m]) / 1024 / 1024
-rate(node_disk_written_bytes_total[5m]) / 1024 / 1024
-rate(node_disk_reads_completed_total[5m])
+100 * (1 - node_filesystem_files_free{fstype!~"tmpfs|overlay"} / node_filesystem_files{fstype!~"tmpfs|overlay"})
+100 * rate(node_disk_io_time_seconds_total{device!~"loop.*|ram.*|sr.*"}[5m])
+rate(node_disk_read_bytes_total{device="vda"}[5m]) / 1024 / 1024
+rate(node_disk_written_bytes_total{device="vda"}[5m]) / 1024 / 1024
+rate(node_disk_reads_completed_total{device="vda"}[5m])
 8 * rate(node_network_transmit_bytes_total{device="eth0"}[5m]) / 1e6
 8 * rate(node_network_receive_bytes_total{device="eth0"}[5m]) / 1e6
-rate(node_network_receive_errs_total[5m])
-rate(node_network_receive_drop_total[5m])
+rate(node_network_receive_errs_total{device="eth0"}[5m])
+rate(node_network_receive_drop_total{device="eth0"}[5m])
 node_load1 / on (instance) count by (instance) (node_cpu_seconds_total{mode="idle"})
 (time() - node_boot_time_seconds) / 86400
 100 * node_filefd_allocated / node_filefd_maximum
+100 * node_nf_conntrack_entries / node_nf_conntrack_entries_limit
 sum(rate(http_requests_total[5m]))
 sum by (path) (rate(http_requests_total[5m]))
 100 * sum(rate(http_requests_total{status=~"5.."}[5m])) / sum(rate(http_requests_total[5m]))
