@@ -21,35 +21,67 @@ tags: [vLLM, Qwen3-Embedding, Docker, Go, 向量检索, CPU 推理, CentOS Strea
 
 ```mermaid
 flowchart TB
-    subgraph CLIENT[你的 Go 服务]
-        G1[业务逻辑 切片 或 查询] --> G2[连接池 + worker 池]
+    subgraph CLIENT[Go 业务侧]
+        U1[批量入库<br/>按字符预算切批 每批 8 条 1500 字]
+        U2[在线查询<br/>单条 低延迟优先]
+        U1 --> C1
+        U2 --> C1
+        C1[Client<br/>连接池 加 超时 加 退避重试]
+        C1 --> W1[worker 池<br/>并发不超过 max-num-seqs]
     end
 
-    subgraph HOST[服务器 192.168.101.198  CentOS Stream 9]
-        subgraph C[vLLM 容器 vllm-cpu]
-            A[API Server 端口 8000]
-            E[EngineCore 调度器]
-            S[Scheduler 与 continuous batching]
-            W[Worker 模型执行器 CPU]
-            KV[(KV Cache 池 显存 或 内存)]
+    subgraph HOST[宿主机 192.168.101.198 2 核 3.5 GiB 无显卡]
+        PM[端口映射 8000 到 8000]
+
+        subgraph CT[容器 vllm-cpu 官方 CPU 镜像 7.82 GB]
+            API[API Server 进程<br/>v1/embeddings 与 tokenize 与 health 与 models]
+            SHM[共享内存 /dev/shm 512 MB<br/>父进程与引擎子进程之间传数据]
+
+            subgraph ENG[EngineCore 进程]
+                TZ[分词 tokenizer<br/>按 max-model-len 256 截断]
+                WD[等待队列<br/>max-num-seqs 2]
+                SC[调度器 Scheduler<br/>攒批 max-num-batched-tokens 512]
+                WK[模型执行器 Worker<br/>CPU 上 OMP 绑核 0 到 1]
+                KVC[(KV cache 池<br/>128 MB 约 1152 token)]
+                PL[last-token 池化<br/>加 L2 归一化]
+            end
         end
-        M[(模型权重 只读挂载)]
+
+        MD[(权重目录 /models/qwen3-emb-0.6b<br/>只读挂载 ro)]
+        TC[(Triton 编译缓存 3.4 MB<br/>挂出来重启可复用)]
     end
 
-    G2 -->|POST /v1/embeddings| A
-    A --> E
-    E --> S
-    S --> W
-    S -.分配.-> KV
-    M --> W
-    A -->|200 向量 或 排队| G2
+    subgraph DOWN[下游]
+        V[(向量库<br/>1024 维)]
+    end
+
+    W1 -->|POST /v1/embeddings| PM
+    PM --> API
+    API -->|提交请求| SHM
+    SHM -->|入队| ENG
+    TZ --> WD
+    WD --> SC
+    SC --> WK
+    SC -.按需分配槽位.-> KVC
+    WK --> PL
+    PL -->|1024 维向量 JSON| API
+    MD --> WK
+    TC -.首次 JIT 编译后复用.-> WK
+    API -.队列满时只排队 不返回 429.-> W1
+    W1 --> V
 ```
+
+这张图要按三层读，每一层都对应后面一个真实参数：
+
+1. **左边（你的服务）**：批量入库和在线查询共用同一个 `Client`（连接池 + 超时 + 退避）与 worker 池。约束只有一条——**worker 数别超过服务端的 `max-num-seqs`**，超了不报错，只是 p99 一路变差（实测 4 并发把 p50 从 4 秒推到 13 秒）。
+2. **中间（容器内，关键）**：vLLM 是**两个进程**——`API Server` 收 HTTP，`EngineCore` 干活，中间靠 `/dev/shm` 共享内存传数据。这就是为什么第 5 节第一版命令不加 `--shm-size` 会直接死在 64 MB 上：不是模型的问题，是这两个进程握不了手。
+3. **右边（下游）**：`EngineCore` 内部再拆成 分词 → 等待队列 → 调度器攒批 → 执行器 → 池化，KV cache 池挂在调度器旁边按需分配。**embedding 其实用不到 KV cache**，但 vLLM 仍会预留，于是有了 `--kv-cache-memory-bytes` 这个不得不学的参数。
 
 几个必须弄懂的术语，后面所有参数都围绕它们：
 
-- **API Server / EngineCore 分离**：vLLM 把 HTTP 层和推理层拆成两个进程。好处是 HTTP 层可以随便重启而不丢模型；代价是两者之间用共享内存通信——**这就是后面 `/dev/shm` 报错的根源**。
+- **API Server / EngineCore 分离**：vLLM 把 HTTP 层和推理层拆成两个进程（上图中间那两个方框）。好处是 HTTP 层可以随便重启而不丢模型；代价是两者之间必须靠共享内存通信。
 - **Scheduler + continuous batching**：请求来了不立刻算，先在调度器里排队，攒到一定规模一起算，算完一批里的某条立刻返回，不必等整批结束。这是 vLLM 吞吐高的核心机制。
-- **KV Cache**：生成式模型要缓存历史 token 的 Key/Value 以免重复计算。**embedding 模型其实不需要它**，但 vLLM 的调度器仍会预留一块空间（哪怕用不上），在内存紧张的机器上，这块预留会直接把启动搞挂——本文第 5 节有真实复现。
+- **KV Cache**：生成式模型要缓存历史 token 的 Key/Value 以免重复计算。**embedding 模型其实不需要它**，但 vLLM 的调度器仍会预留一块空间（哪怕用不上），所以小内存机器要显式把这块压小。
 - **pooling runner**：embedding 任务的执行方式。它把"每个 token 一个向量"压成"一句话一个向量"。Qwen3-Embedding 用的是 `last-token`（取最后一个 token），配置文件 `1_Pooling/config.json` 里写着，vLLM 会自动读。
 
 ## 一、先算账：这台机器能不能跑 vLLM
@@ -1184,33 +1216,48 @@ go build -o vllm-demo .
 
 ### 四、一次请求的完整时序
 
+下面这张图把"一个批次从进来到变成向量"拆到每个环节，重点是两条和 TEI 不一样的行为：**队列满了选择排队而不是返回 429**，以及**首个请求要等 Triton 编译内核**。
+
 ```mermaid
 sequenceDiagram
     autonumber
-    participant W as Go worker 池 2 个 goroutine
+    participant W as worker goroutine
     participant C as Client 连接池
-    participant A as vLLM API Server
-    participant E as EngineCore 调度器
-    participant K as KV Cache 池
-    participant M as Worker 模型执行器
+    participant A as API Server
+    participant E as EngineCore
+    participant S as 调度器
+    participant K as KV cache 池
+    participant M as 模型执行器
+
+    Note over W,M: 容器启动 97 到 126 秒，首个请求命中编译缓存约 3.4 秒，否则 21 到 25 秒
 
     W->>C: Embed 一批 2 条文本
     C->>A: POST /v1/embeddings
-    A->>A: 校验 + 分词
-    A->>E: 提交请求
-    E->>E: 放入等待队列
-    alt 队列长度超过 max-num-seqs
-        E-->>E: 排队等待 延迟升高但不拒绝
-    else 有空位
-        E->>K: 申请 KV 槽位
-        E->>M: 攒批执行 前向计算
-        M-->>E: 每 token 隐向量
-        E->>E: last-token 池化 + 归一化
-        E-->>A: 1024 维向量
-        A-->>C: 200 JSON 含 index 与 embedding
-        C-->>W: 按 index 归位后的 float32 切片
+    A->>A: 校验 payload 与 model 名称
+    A->>E: 通过共享内存提交
+    E->>E: 分词，按 max-model-len 256 截断
+    E->>S: 交给调度器
+    alt 在算的序列已达 max-num-seqs
+        S-->>E: 先排队，不拒绝
+        Note over S: 排队表现为延迟升高，不是 429
     end
+    S->>K: 申请 KV 槽位
+    S->>M: 攒批执行，单批 token 上限 512
+    M->>M: 逐层注意力与 FFN
+    M->>M: 取最后一个 token 的隐向量
+    M->>M: L2 归一化
+    M-->>S: 向量结果
+    S-->>E: 按请求归位
+    E-->>A: 1024 维向量
+    A-->>C: 200 JSON，data 里含 index 与 embedding
+    C-->>W: 顺序对齐的 float32 切片
+    Note over E,M: GPU 部署时这里换成 CUDA 内核，并发从 2 提到 256，批次 token 从 512 提到 32768
 ```
+
+图里两个细节，直接决定你的客户端代码怎么写：
+
+- **"排队"和"429"是两种完全不同的信号**。TEI 队列满会返回 429，客户端该退避重试；vLLM 只把请求放在队列里等，HTTP 连接就那么挂着。所以对 vLLM **超时时间才是关键**——入库任务设 120 秒没风险，在线查询设 5 秒才能保证用户不看到转圈。
+- **首个请求 3 秒还是 25 秒，取决于编译缓存**。Triton 在 CPU 上要现场编译内核，缓存目录只有 3.4 MB，挂出来（`-v /opt/vllm/cache:/cache`）就能把每次重启后的首次延迟从 21~25 秒压到 3.4 秒。
 
 ### 五、集成到项目里的四条建议
 
