@@ -18,27 +18,62 @@ tags: [TEI, text-embeddings-inference, Qwen3-Embedding, Docker, Go, 向量检索
 一句话：TEI 是一个用 Rust 写的**向量化推理服务器**，你把文本 POST 给它，它返回向量。它内部帮你做了四件事——分词、攒批、前向计算、池化归一化——你只需要关心 HTTP 接口。
 
 ```mermaid
-flowchart LR
-    subgraph APP[你的 Go 业务服务]
-        A1[业务逻辑 文档切片 或 查询] --> A2[EmbedClient 连接池]
-        A2 --> A3[worker 池 4 个 goroutine]
+flowchart TB
+    subgraph CLIENT[你的 Go 业务服务]
+        U1[离线入库<br/>文档切片 每片 小于等于 2048 token]
+        U2[在线查询<br/>用户问题 单条]
+        U1 --> C1
+        U2 --> C1
+        C1[EmbedClient<br/>连接池 加 超时 加 429 退避重试]
+        C1 --> W1[worker 池<br/>并发数 小于等于 服务端并发上限]
     end
 
-    subgraph HOST[服务器 192.168.101.198 CentOS Stream 9]
-        subgraph DC[Docker 容器 tei-embed]
-            S1[TEI HTTP 服务 端口 80]
-            S2[请求队列 与 动态攒批]
-            S3[推理后端 candle CPU 或 CUDA GPU]
+    subgraph HOST[宿主机 192.168.101.198 CentOS Stream 9 2 核 3.5 GiB 无显卡]
+        PM[端口映射 8080 到 80]
+
+        subgraph DC[容器 tei-embed 按主机换镜像标签 cpu 或 cuda]
+            H1[HTTP 路由层<br/>embed /v1/embeddings 与 health info metrics]
+            TK[tokenization workers<br/>2 个线程 切 token 加 截断]
+            Q1[请求队列<br/>max-concurrent-requests 16]
+            Q2[动态攒批<br/>max-batch-tokens 2048 与 max_batch_requests 4]
+            B1[candle 后端<br/>CPU 模式 float32]
+            B2[CUDA 后端<br/>GPU 模式 float16]
+            PO[池化 last-token<br/>加 L2 归一化]
         end
-        M[(模型权重目录 /opt/models 只读挂载)]
+
+        M[(模型权重目录 /opt/models<br/>只读挂载 ro)]
+        MON[监控采集<br/>Prometheus 抓 metrics 的 te_ 指标]
     end
 
-    A3 -->|POST /v1/embeddings| S1
-    S1 --> S2
-    S2 --> S3
-    M --> S3
-    S1 -->|200 向量 或 429 过载| A3
+    subgraph DOWN[下游]
+        V[(向量库<br/>0.6B 1024 维 与 4B 2560 维)]
+        BIZ[检索排序 或 召回评估]
+    end
+
+    W1 -->|POST /v1/embeddings| PM
+    PM --> H1
+    H1 --> TK
+    TK --> Q1
+    Q1 --> Q2
+    Q2 --> B1
+    Q2 -.GPU 主机上换成这个后端.-> B2
+    B1 --> PO
+    B2 --> PO
+    M --> B1
+    M --> B2
+    PO -->|200 向量数组| H1
+    H1 -.429 Model is overloaded.-> W1
+    H1 -.GET health 与 info 做探活.-> W1
+    PO --> V
+    V --> BIZ
+    H1 --> MON
 ```
+
+这张图值得按三段读：
+
+1. **左边（你的服务）**：离线入库和在线查询其实是两种负载——前者批量、能吃满批次；后者单条、更在乎延迟。它们共用同一个 `EmbedClient`（连接池 + 超时 + 429 退避）和 worker 池，所以"worker 数 ≤ 服务端并发上限"这条约束对两者都成立。
+2. **中间（容器内）**：HTTP 层 → 分词 → 队列 → 攒批 → 后端 → 池化，是一条严格的串行流水线。`max-batch-tokens 2048` 和 `max_batch_requests 4` 是这条流水线的"阀门"，前者按 token 算、后者是 CPU 后端**写死的上限**（日志里那句 `Backend does not support a batch size > 4` 说的就是它）。
+3. **右边（下游）**：向量维度在这里分叉——0.6B 出 1024 维、4B 出 2560 维，直接影响向量库的存储与检索成本；`/metrics` 单独一路给 Prometheus，指标前缀是 `te_` 不是 `tei_`。
 
 几个术语先解释清楚，后面不再重复：
 
@@ -1058,33 +1093,53 @@ go build -o tei-demo .
 
 ### 四、一次并发请求的完整时序
 
+下面这张图把"一个批次从进来到变成向量"拆到每个参与者，包含两条分支：**队列没满**（正常路径）和**队列满了**（429 退避重试，就是本文第七节实测里 6 个请求被打回的那种情况）。
+
 ```mermaid
 sequenceDiagram
     autonumber
-    participant W as Go worker 池 4 个 goroutine
-    participant C as EmbedClient 连接池
-    participant S as TEI HTTP 服务
-    participant Q as 请求队列 与 攒批
-    participant B as 推理后端 candle CPU
-    participant M as 模型权重 Qwen3-Embedding-0.6B
+    participant W as worker 池
+    participant C as EmbedClient
+    participant H as TEI HTTP 层
+    participant TK as 分词 workers
+    participant Q as 队列与攒批
+    participant B as 推理后端
+    participant V as 向量库
+
+    Note over W,B: 启动后先 warmup 一次，把图优化和内存分配摊掉，不计入延迟统计
 
     W->>C: Embed 一批 4 条文本
-    C->>S: POST /v1/embeddings
-    S->>S: 校验 payload 与分词 2 个 tokenization worker
-    alt 队列已满
-        S-->>C: 429 Model is overloaded
-        C->>C: 指数退避 加随机抖动后重试
-    else 正常排队
-        S->>Q: 入队等待攒批
-        Q->>B: 凑成批次 最多 4 个请求 2048 token
-        B->>M: 前向计算
-        M-->>B: 每 token 一个隐向量
-        B->>B: last-token 池化 加 L2 归一化
-        B-->>S: 1024 维向量列表
-        S-->>C: 200 JSON 含 index 与 embedding
-        C-->>W: 按 index 归位后的 float32 切片
+    C->>H: POST /v1/embeddings
+    H->>H: 校验 payload 大小，上限 2 MB
+    H->>TK: 提交分词
+    TK-->>H: 返回 token id 与实际长度，超长则截断
+    H->>Q: 请求入队
+
+    alt 队列已满，并发超过 16
+        Q-->>H: 拒绝入队
+        H-->>C: 429 Model is overloaded
+        C->>C: 退避 200ms 400ms 800ms，再叠加 0 到 100ms 抖动
+        C->>H: 重试同一批
+        H->>Q: 重新入队
     end
+
+    Q->>Q: 攒批，最多 4 个请求，合计不超过 2048 token
+    Q->>B: 一批一起做前向计算
+    B->>B: 逐层注意力与 FFN
+    B->>B: 取最后一个 token 的隐向量
+    B->>B: L2 归一化，长度缩放为 1
+    B-->>Q: 1024 维向量
+    Q-->>H: 按 index 归位
+    H-->>C: 200 JSON，data 里含 index 与 embedding
+    C-->>W: 顺序对齐的 float32 切片
+    W->>V: 写入向量库，或直接比对，此时余弦等于点积
+    Note over C,Q: GPU 部署时流程不变，只是攒批上限从 4 请求 2048 token 放开到 512 请求 16384 token
 ```
+
+图里有两个容易被忽略、但直接决定压测结果的细节：
+
+- **429 之后的那个箭头是"重试同一批"，不是"重新发起一次新任务"**。重试必须复用同一份 payload，否则你白白重算一遍分词，还多占一次队列位置——高并发下正是这样把队列彻底堵死的。
+- **池化和归一化在推理后端里完成，HTTP 层只做搬运**。所以 `/embed` 和 `/v1/embeddings` 两个接口拿到的向量必然一致，不用担心"换个接口数值会变"。
 
 ### 五、集成到你项目里的三个建议
 
