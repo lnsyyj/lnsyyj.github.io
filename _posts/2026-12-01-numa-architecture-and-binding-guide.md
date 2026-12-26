@@ -1,10 +1,10 @@
 ---
 layout: post
-title: NUMA 完全指南：架构、数据流、绑核，以及为什么"绑了核反而更慢"
-description: 从 SMP 的总线天花板讲到 NUMA 的节点、距离表与跨 socket 数据流,把 first-touch、mempolicy、中断亲和、K8s Topology Manager 一层层拆开,配 11 张架构与时序图、三段可编译可运行的代码和一套真机巡检脚本,让不熟悉硬件的同学也能自己配出正确的绑核方案。
+title: NUMA 彻底讲清楚：架构、作用、应用绑核与全套落地实践
+description: 从 SMP 的总线天花板讲到 NUMA 节点、距离表与跨 socket 数据流,把 first-touch、mempolicy、三层绑核、系统调用、C/Go/Java/Python 应用内绑核、cpuset 隔离、中断与 DMA 亲和、CXL 内存分层、K8s Topology Manager 一层层拆开,配 16 张架构与时序图、多段逐行注释且可编译运行的代码和一套真机巡检脚本,让零基础读者也能自己配出正确的绑核方案。
 date: 2026-12-01 00:00:00 +0800
 categories: [技术, 操作系统]
-tags: [NUMA, 内存, 绑核, CPU亲和性, 性能优化, Linux, SMP, UPI, first-touch, K8s]
+tags: [NUMA, 内存, 绑核, CPU亲和性, 性能优化, Linux, SMP, UPI, first-touch, sched_setaffinity, mbind, cpuset, K8s, CXL]
 ---
 
 一句话:**NUMA 把"内存访问速度"变成了一个跟位置有关的问题——同一个变量,在这颗核上读要 90 纳秒,在另一颗核上读要 170 纳秒,而编译器不会告诉你这件事。**
@@ -552,7 +552,7 @@ Linux 提供了几种 mempolicy,用 `numactl` 或 `set_mempolicy()` 设置:
 - **追求最大带宽、且数据大家都要读**:`--interleave=all`,把页打散,让两个内存控制器同时干活。
 - **既想省心又不想踩大坑**:`--preferred`,溢出机制保证不会因为节点满而失败。
 
-`bind` 和 `preferred` 的关键差别:**bind 是硬约束,节点满了宁可触发回收甚至 OOM;preferred 是软约束,节点满了自动去借。** 生产环境用 bind 要非常小心,下面第八章会讲这个坑。
+`bind` 和 `preferred` 的关键差别:**bind 是硬约束,节点满了宁可触发回收甚至 OOM;preferred 是软约束,节点满了自动去借。** 生产环境用 bind 要非常小心,下面第十四章会讲这个坑。
 
 ### 4.4 三种典型错误写法
 
@@ -653,7 +653,7 @@ echo 0 > /proc/sys/kernel/numa_balancing
 | 显式 hugetlbfs 大页 | **必须按节点预先分配** | 每个 node 的 hugepages 是独立池子,配错就分不到 |
 | KSM(内存去重) | 可能把两个不同节点的相同页**合并到一处** | 合并后有一方必然远端访问,延迟敏感场景建议关 |
 | 内存压缩 zswap | 与 NUMA 无关,但加剧 CPU 开销 | — |
-| 页回收 zone reclaim | 本 node 内存紧张时可能触发 | 见第九章第 5 条 |
+| 页回收 zone reclaim | 本 node 内存紧张时可能触发 | 见第十四章第 5 条 |
 
 大页的 per-node 配置长这样:
 
@@ -905,8 +905,8 @@ numactl --membind=0 ./app
 
 # ========== 绑定已有进程 ==========
 taskset -pc 0-15 PID                  # 改 CPU 亲和
-numactl --cpunodebind=0 --membind=0 -- PID   # 注意:numactl 不能改已运行进程的策略
-echo 0 > /proc/PID/...                # 没有这个接口
+# 注意:numactl 只能在 exec 新程序时生效,不能改已运行进程的内存策略
+# /proc/PID/ 下也没有"直接改 mempolicy"的接口,只能靠 migratepages 或程序自己调 set_mempolicy
 
 # 已有进程改内存策略:先用 migratepages 把页搬过去
 numactl --hardware | grep cpus        # 先确认目标 node 的 CPU 范围
@@ -1122,7 +1122,7 @@ flowchart TD
 | DPDK | 严格绑核 + 大页按节点配 + 中断关掉轮询 | 极致延迟 | `--socket-mem 4096,4096 --lcores` |
 | Java 服务 | `-XX:+UseNUMA` + 绑核 | JVM 会按 node 分代分配 | `numactl --cpunodebind=0 java -XX:+UseNUMA` |
 | HPC / MPI | 每 rank 绑一个核 + 就近内存 | 通信和计算都要对齐 | `numactl --physcpubind=N --membind=N` |
-| 容器平台 | cpuset + mems 同时限制 | 避免漂移 | 见第七章 |
+| 容器平台 | cpuset + mems 同时限制 | 避免漂移 | 见第九章 |
 
 **关于 MySQL 的具体建议**(很多人问):
 
@@ -1132,9 +1132,567 @@ flowchart TD
 
 ---
 
-## 七、容器与 Kubernetes 里的 NUMA
+## 七、应用自己怎么绑核:从命令行走进代码
 
-### 7.1 cpuset 的两个文件必须一起设
+上一章讲的是"用命令把别人家程序绑好"。这一章讲的是**我们的应用怎么自己绑**——比如一个 Go 服务想让网卡轮询线程独占某几个核,一个 Java 程序想让堆按节点分配,一个 C++ 计算引擎想让每个线程初始化自己的本地内存。
+
+### 7.1 三条路,先选对再动手
+
+| 路线 | 怎么做 | 优点 | 局限 | 适合 |
+| --- | --- | --- | --- | --- |
+| 外部命令 | `numactl` / `taskset` / `systemd` / cgroup | 不改代码,改启动参数即可 | 进程内无法按线程差异化 | **首选,覆盖 80% 场景** |
+| 系统调用 | `sched_setaffinity()` / `mbind()` | 线程级精细控制,随业务动态调整 | 要写代码、要处理错误 | 网卡轮询、HPC、数据库、DPDK |
+| 运行时参数 | `GOMAXPROCS`、`-XX:+UseNUMA` 等 | 贴合语言调度器 | 各语言/版本支持程度不同 | Go / Java / .NET 服务 |
+
+> 一个总原则:**能外层绑就别在代码里绑**。外层 `numactl` 设好的亲和性和内存策略,会被新创建的线程自动继承,最省心。只有当"同一个进程里不同线程要绑到不同核/不同节点"时,才需要走进代码。
+
+### 7.2 内核里到底记了什么:一张图看懂绑核的落点
+
+很多人写绑核代码时最常犯的错,是把"进程的 CPU 亲和性""线程的内存策略""cgroup 的限制"混成一件事。它们其实是内核里三个不同的对象,最终在调度和缺页时汇合:
+
+```mermaid
+flowchart TB
+    subgraph USER["用户态:一个进程里的两个线程"]
+        T0["线程 A<br/>task_struct<br/>cpus_ptr = 允许运行的 CPU 集合"]
+        T1["线程 B<br/>task_struct<br/>cpus_ptr = 允许运行的 CPU 集合"]
+        MM["mm_struct<br/>地址空间<br/>默认 mempolicy"]
+        VMA1["VMA 1<br/>没有单独策略<br/>继承 mm 的默认策略"]
+        VMA2["VMA 2<br/>被 mbind 设过<br/>MPOL_BIND(node 0)"]
+        T0 --> MM
+        T1 --> MM
+        MM --> VMA1
+        MM --> VMA2
+    end
+
+    subgraph CG["cgroup v2 cpuset:天花板"]
+        CS["cpuset.cpus = 0-47<br/>cpuset.mems = 0<br/>任何线程都不能越界"]
+    end
+
+    subgraph KRN["内核关键路径"]
+        SCHED["调度器<br/>最终可选 CPU<br/>= cpus_ptr ∩ cpuset.cpus"]
+        PF["缺页异常<br/>do_page_fault / 分配物理页"]
+        MP["内存策略判定<br/>查 VMA 策略,再查 mm 默认策略<br/>bind / preferred / interleave / local"]
+        PT[("页表 PTE<br/>记下物理页帧号")]
+    end
+
+    subgraph HW["物理硬件"]
+        N0["Node 0<br/>CPU 0-47 + DRAM 0"]
+        N1["Node 1<br/>CPU 48-95 + DRAM 1"]
+    end
+
+    CS -.硬约束.-> SCHED
+    CS -.硬约束.-> MP
+    T0 --> SCHED
+    SCHED -->|"只能挑到这些核"| N0
+    PF --> MP
+    VMA1 --> MP
+    VMA2 --> MP
+    MP -->|"策略指向 node0"| N0
+    MP -.->|"策略允许或溢出"| N1
+    N0 --> PT
+    N1 --> PT
+```
+
+读图记住四句话:
+
+- **`task_struct` 是线程级的**,`sched_setaffinity(0, ...)` 改的是调用它的那个线程,不是整个进程。这是第一号坑。
+- **`mempolicy` 可以挂在两个地方**:挂在 `mm_struct` 上是进程默认策略(`set_mempolicy`),挂在某一段 VMA 上是局部策略(`mbind`)。局部策略优先。
+- **VMA**(Virtual Memory Area,虚拟内存区域)是内核描述"一段连续虚拟地址"的单位,`malloc` 出来的每一大块地址都对应 VMA。策略挂在 VMA 上,**只对这段地址将来新分配的页生效**。
+- **cgroup cpuset 是天花板**:哪怕你在代码里把自己绑到 CPU 60,只要容器 cpuset 只允许 0-47,交集一算还是只能在 0-47 里跑,而且不会报错。
+
+### 7.3 四个必须认识的系统调用
+
+| 系统调用 | 管什么 | 最容易踩的坑 |
+| --- | --- | --- |
+| `sched_setaffinity(pid, size, mask)` | 设 CPU 亲和性 | `pid=0` 表示**当前线程**;传入的 mask 必须和 cpuset 有交集,否则 `EINVAL` |
+| `set_mempolicy(mode, nodemask, maxnode)` | 设**当前线程**的默认内存策略 | 只影响之后的新分配;已分配的页不动 |
+| `mbind(addr, len, mode, nodemask, maxnode, flags)` | 给**指定地址区间**设策略 | `addr` 必须页对齐;默认只影响之后触发的缺页,想搬已有页要加 `MPOL_MF_MOVE` |
+| `move_pages(pid, count, pages, nodes, status, flags)` | 查询或迁移**指定页** | `nodes=NULL` 时只查询不搬家,是验证落点最直接的办法 |
+
+三个一定要解释清楚的术语:
+
+- **pid = 0**:在 `sched_setaffinity`、`mbind`、`move_pages` 这几个调用里,`0` 都指"调用这个 syscall 的当前线程"。想管别的线程,要传它的 TID(`gettid()`),传进程 PID 只会影响主线程。
+- **MPOL_BIND(硬绑定) vs MPOL_PREFERRED(优先)**:前者是"只能放这里",节点满了就回收甚至 OOM;后者是"优先放这里,满了去借"。生产环境不确定容量时优先用后者。
+- **首触与 mbind 的顺序**:`mbind` 必须作用在**已经存在但还没被触碰**的 VMA 上,所以顺序是 `malloc → mbind → 首次写入`。如果反过来先写再 `mbind`,页已经落位了,必须显式加 `MPOL_MF_MOVE` 才会搬。
+
+### 7.4 正确的启动顺序:一张时序图钉死
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant APP as 应用 main()
+    participant CG as cgroup cpuset
+    participant K as 内核(syscall)
+    participant MM as malloc / VMA
+    participant PF as 缺页处理
+    participant W as 工作线程
+    participant N0 as Node 0 内存
+
+    APP->>CG: ① 核对 cpuset.cpus 与 cpuset.mems 的范围
+    CG-->>APP: 允许 CPU 0-47、内存 node 0
+    APP->>K: ② sched_setaffinity(0, node0 的 CPU 集合)
+    K->>K: ③ 与 cpuset 求交集,写入 task_struct.cpus_ptr
+    APP->>MM: ④ malloc(大块缓冲区) → 只创建 VMA,0 个物理页
+    MM-->>APP: 返回虚拟地址
+    APP->>K: ⑤ mbind(缓冲区, MPOL_BIND, node0)
+    Note over K: 只是把策略挂到这段 VMA 上<br/>此刻仍没有分配物理页
+    APP->>W: ⑥ 创建工作线程(自动继承 CPU 亲和与默认策略)
+    W->>PF: ⑦ 只写自己负责的那段(首次触碰)
+    PF->>K: ⑧ 查 VMA 策略 → 只允许 node0
+    K->>N0: ⑨ 分配物理页,建立页表映射
+    W->>N0: ⑩ 后续计算全部本地访问
+    Note over W,N0: 验证:numastat -p 的 other_node ≈ 0
+```
+
+**顺序错了会怎样?** 如果第 ⑤ 步放到第 ⑦ 步之后,页已经按 first-touch 落在各节点,再 `mbind` 默认一个页都不搬,你会以为"绑了内存"而实际上全没生效。**判断标准永远是看 `numastat -p`,不是看代码里有没有调过 API。**
+
+### 7.5 C 语言:完整可编译示例(绑核 + 绑内存 + 验证)
+
+下面这段程序把上面时序图的每一步都做了一遍,并且用 `move_pages` 亲自把每一页的落点打印出来。它不依赖任何前置步骤,直接复制即可编译运行。
+
+```c
+/* app_bind.c —— 程序内完成"绑核 + 绑内存 + 首触初始化 + 查询落点"
+ * 编译:gcc -O2 -Wall -o app_bind app_bind.c -lnuma
+ * 依赖:libnuma 开发包(apt install libnuma-dev / yum install numactl-devel)
+ * 运行:./app_bind 0        (参数是目标 NUMA 节点号,默认 0)
+ * 验证:另开终端执行 taskset -pc <PID> 与 numastat -p <PID>
+ */
+#define _GNU_SOURCE                    /* 打开 sched_setaffinity 等 GNU 扩展的声明 */
+#include <sched.h>                     /* cpu_set_t、CPU_ZERO、CPU_SET、sched_setaffinity */
+#include <stdio.h>                     /* printf / fprintf */
+#include <stdlib.h>                    /* malloc / free / strtol / exit */
+#include <unistd.h>                    /* sysconf / getpid / getchar */
+#include <errno.h>                     /* errno 系列错误码 */
+#include <numa.h>                      /* libnuma:节点查询与位图辅助函数 */
+#include <numaif.h>                    /* mbind / MPOL_BIND / move_pages 的声明与常量 */
+
+#define ALLOC_MB 256                   /* 演示缓冲区大小 256MB,远大于 L3 缓存 */
+
+/* 查询某个 NUMA 节点下的全部逻辑 CPU,按值返回 cpu_set_t */
+static cpu_set_t cpus_of_node(int node)
+{
+    cpu_set_t set;                     /* 内核亲和性位图,上限 CPU_SETSIZE 位 */
+    CPU_ZERO(&set);                    /* 先清零,避免栈上残留垃圾位 */
+
+    struct bitmask *bm = numa_allocate_cpumask();  /* libnuma 的动态位图,不受 1024 位限制 */
+    if (!bm) { perror("numa_allocate_cpumask"); exit(1); }
+    if (numa_node_to_cpus(node, bm) != 0) {        /* 让内核填充该节点拥有的 CPU */
+        fprintf(stderr, "读取 node %d 的 CPU 列表失败\n", node);
+        numa_free_cpumask(bm);         /* 出错也要释放,避免泄漏 */
+        exit(1);
+    }
+    int limit = numa_num_configured_cpus();        /* 整机配置的逻辑 CPU 数 */
+    if (limit > CPU_SETSIZE) limit = CPU_SETSIZE;  /* CPU_SET 宏不能越界写 */
+    for (int c = 0; c < limit; c++) {
+        if (numa_bitmask_isbitset(bm, c))          /* 这个 CPU 属于目标节点 */
+            CPU_SET(c, &set);                      /* 加入亲和性集合 */
+    }
+    numa_free_cpumask(bm);                         /* 释放临时位图 */
+    return set;                                    /* 结构体按值返回 */
+}
+
+int main(int argc, char **argv)
+{
+    int node = (argc > 1) ? (int)strtol(argv[1], NULL, 10) : 0;  /* 目标节点,默认 0 */
+    if (numa_available() < 0) {                    /* 检查内核是否支持 NUMA API */
+        fprintf(stderr, "本机不支持 NUMA\n");
+        return 1;
+    }
+    if (node < 0 || node > numa_max_node()) {      /* 避免传入不存在的节点号 */
+        fprintf(stderr, "节点号应在 0..%d 之间\n", numa_max_node());
+        return 1;
+    }
+
+    /* 第 1 步:绑定 CPU 亲和性 */
+    cpu_set_t set = cpus_of_node(node);            /* 取得目标节点的 CPU 集合 */
+    /* 第一个参数 0 = 当前线程;此后它创建的新线程会继承这份亲和性 */
+    if (sched_setaffinity(0, sizeof(set), &set) != 0) {
+        perror("sched_setaffinity");               /* 常见原因:和 cgroup cpuset 没有交集 */
+        return 1;
+    }
+    printf("pid=%d 已把当前线程绑到 node %d 的 CPU\n", (int)getpid(), node);
+
+    /* 第 2 步:先申请虚拟内存,再给这段 VMA 挂内存策略 */
+    long page = sysconf(_SC_PAGESIZE);             /* 查询系统页大小,通常 4096 字节 */
+    if (page <= 0) { perror("sysconf"); return 1; }
+    size_t len = ((size_t)ALLOC_MB * 1024 * 1024 / (size_t)page) * (size_t)page;
+    unsigned char *buf = malloc(len);              /* 只是虚拟地址,VMA 建立,尚无物理页 */
+    if (!buf) { perror("malloc"); return 1; }
+
+    unsigned long nodemask = 1UL << node;          /* 位图:只置位目标节点 */
+    /* MPOL_BIND = 硬绑定;MPOL_MF_STRICT = 若范围内已有页不在该节点就报错 */
+    if (mbind(buf, len, MPOL_BIND, &nodemask,
+              (unsigned long)numa_max_node() + 1, MPOL_MF_STRICT) != 0) {
+        perror("mbind");                           /* mbind 要求 addr 页对齐,len 按页取整 */
+        free(buf);
+        return 1;
+    }
+    printf("已给 %zu MB 虚拟地址设置 MPOL_BIND(node %d),尚未触碰任何页\n",
+           len / (1024 * 1024), node);
+
+    /* 第 3 步:逐页首次写入,真正触发缺页并按策略落位 */
+    volatile unsigned char *vbuf = buf;            /* volatile 防止 -O2 把纯写入优化掉 */
+    unsigned long sum = 0;
+    for (size_t off = 0; off < len; off += (size_t)page) {
+        vbuf[off] = 1;                             /* 每页的第一次写 = 一次缺页 = 一次分配 */
+        sum += vbuf[off];                          /* 读回累加,保证写入不可被消除 */
+    }
+    printf("首触完成,校验和=%lu\n", sum);
+
+    /* 第 4 步:用 move_pages 查询每一页真正落在哪个节点 */
+    size_t npages = len / (size_t)page;            /* 总页数 */
+    void **pages = malloc(npages * sizeof(void *));/* 每页的虚拟地址数组 */
+    int *status = malloc(npages * sizeof(int));    /* 内核回填的落点节点号数组 */
+    if (!pages || !status) { perror("malloc pages/status"); return 1; }
+    for (size_t i = 0; i < npages; i++)
+        pages[i] = buf + i * (size_t)page;         /* 逐页填入地址 */
+
+    /* nodes 传 NULL、flags 传 0 时,move_pages 只查询不搬页 */
+    if (move_pages(0, npages, pages, NULL, status, 0) != 0) {
+        perror("move_pages");                      /* 页被换出或权限不足时会失败 */
+        free(status); free(pages); free(buf);
+        return 1;
+    }
+    for (int n = 0; n <= numa_max_node(); n++) {
+        size_t cnt = 0;
+        for (size_t i = 0; i < npages; i++)
+            if (status[i] == n) cnt++;             /* 统计落在该节点的页数 */
+        printf("  node %d: %zu 页 (%.1f MB)\n", n, cnt,
+               (double)cnt * (double)page / (1024.0 * 1024.0));
+    }
+    printf("按回车退出,期间可在另一个终端执行 numastat -p %d\n", (int)getpid());
+    getchar();                                     /* 挂住进程方便观察 */
+    free(status);                                  /* 释放查询数组 */
+    free(pages);                                   /* 释放地址数组 */
+    free(buf);                                     /* 释放缓冲区 */
+    return 0;
+}
+```
+
+**预期结果**:`./app_bind 0` 会打印 `node 0: 65536 页 (256.0 MB)`,其他节点 0 页;换 `./app_bind 1` 则全部落在 node 1。**注意**:如果外层已经用 `numactl --membind=0` 绑过内存,再运行 `./app_bind 1` 会因为硬约束冲突而失败或 OOM——绑定不要层层打架。
+
+### 7.6 Go 应用:goroutine 会"乱跑",绑核要配 LockOSThread
+
+Go 和 C 最大的不同是:**Go 的 goroutine 不是 OS 线程**。调度器会把 goroutine 在多个 OS 线程(简称 M)之间搬来搬去,所以:
+
+- 用 `numactl --cpunodebind=0` 启动 Go 程序是最省事的:亲和性是线程属性,新创建的 M 都会继承,所以**所有 Go 线程都跑在 node 0**,`runtime.NumCPU()` 也能识别亲和性范围,进而决定 P 的数量。
+- 但如果你想让"某一个 goroutine 独占某一个核"(典型如网卡轮询、低延迟行情解析),就必须先 `runtime.LockOSThread()` 把它锁在当前 OS 线程上,再调 `sched_setaffinity` 绑这个线程;否则绑完它可能立刻被调度到别的线程上,绑了个寂寞。
+
+```go
+//go:build linux
+// +build linux
+
+/* app_bind.go —— Go 内把每个工作 goroutine 钉到指定 CPU,并首触自己的内存
+ * 运行:go run app_bind.go 0 1      (参数是逻辑 CPU 编号,先用 lscpu -e 挑好)
+ * 验证:另开终端执行 taskset -pc <PID> 与 numastat -p <PID>
+ * 注意:仅 Linux 有效;用 numactl 外层启动更省心,本例演示"线程级差异化绑核"
+ */
+package main
+
+import (
+	"fmt"
+	"os"
+	"runtime"
+	"strconv"
+	"syscall"
+	"unsafe"
+)
+
+const maskWords = 16 // 16 个 uint64 = 1024 位,覆盖 glibc 的 CPU_SETSIZE
+
+// pinCurrentThread 把当前 OS 线程绑定到指定的一个逻辑核
+func pinCurrentThread(cpu int) error {
+	if cpu < 0 || cpu >= maskWords*64 {
+		return fmt.Errorf("CPU 编号越界: %d", cpu)
+	}
+	var mask [maskWords]uint64            // 内核 cpu_set_t 的位图表示
+	mask[cpu/64] = 1 << (uint(cpu) % 64)  // 把第 cpu 位设为 1
+	// SYS_SCHED_SETAFFINITY(pid=0, mask首地址, mask字节数);pid=0 指当前线程
+	_, _, errno := syscall.Syscall(syscall.SYS_SCHED_SETAFFINITY,
+		0, uintptr(unsafe.Pointer(&mask[0])), unsafe.Sizeof(mask))
+	if errno != 0 {
+		return errno                      // 常见 EINVAL:和 cgroup cpuset 无交集
+	}
+	return nil
+}
+
+// worker 锁住当前 OS 线程、绑核,并自己初始化一块 32MB 内存
+func worker(cpu int, done chan<- string) {
+	runtime.LockOSThread()         // 关键:goroutine 与当前 OS 线程绑定,不再被搬走
+	defer runtime.UnlockOSThread() // goroutine 退出时解锁,释放该 OS 线程
+
+	if err := pinCurrentThread(cpu); err != nil {
+		done <- fmt.Sprintf("CPU %d 绑核失败: %v", cpu, err)
+		return
+	}
+	buf := make([]byte, 32<<20)    // 申请 32MB 堆内存,此时还没有物理页
+	for i := 0; i < len(buf); i += 4096 {
+		buf[i] = 1                 // 逐页首触:落在当前 OS 线程所属的节点
+	}
+	done <- fmt.Sprintf("CPU %d 已绑核并首触 32MB,pid=%d", cpu, os.Getpid())
+}
+
+func main() {
+	var cpus []int
+	for _, arg := range os.Args[1:] {
+		n, err := strconv.Atoi(arg)
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "参数必须是逻辑 CPU 编号")
+			os.Exit(1)
+		}
+		cpus = append(cpus, n)
+	}
+	if len(cpus) == 0 {
+		fmt.Fprintln(os.Stderr, "用法: go run app_bind.go <CPU编号> [更多CPU编号...]")
+		os.Exit(1)
+	}
+	// 若外层用 numactl 绑过核,Linux 上 runtime.NumCPU() 会参考亲和性掩码;
+	// 把 GOMAXPROCS 控制在可见核数以内,避免 P 多于可用核
+	runtime.GOMAXPROCS(runtime.NumCPU())
+
+	done := make(chan string, len(cpus))
+	for _, c := range cpus {
+		go worker(c, done)         // 每个 worker 绑一个不同的核
+	}
+	for range cpus {
+		fmt.Println(<-done)
+	}
+	fmt.Println("按回车退出,期间可用 numastat -p 观察内存落点")
+	fmt.Scanln()                   // 挂住进程,留出观察时间
+}
+```
+
+两个必须知道的 Go 特性:
+
+- **Go 的 GC 会跨节点扫描**:后台 GC 线程默认不受你的 worker 绑核约束,如果它们被调度到另一个节点去扫你的堆,依然会产生远端访问。生产级低延迟 Go 服务通常配合 `numactl --cpunodebind=0 --membind=0` 把**整个进程**限制在一个节点内,GC 线程自然也跟着受限。
+- **`GOMAXPROCS` 不是绑核**:它只限制同时执行用户级代码的 P 的数量,不限制线程跑在哪些核上。容器里如果没设好 cpuset,`GOMAXPROCS` 可能按宿主机 192 核启动,造成大量线程抢占和跨节点迁移;Go 1.25 起在 Linux 上会参考 cgroup CPU quota 自动调整,老版本建议显式设置或升级。
+
+### 7.7 Java 应用:让 JVM 和 GC 一起 NUMA 感知
+
+Java 堆往往几十上百 GB,如果 JVM 完全不知道 NUMA 的存在,GC 线程和堆内存会随意落在两边。三个参数最值得记:
+
+| 参数 | 作用 | 什么时候用 |
+| --- | --- | --- |
+| `-XX:+UseNUMA` | 让 GC 按 NUMA 节点划分堆区域,尽量让线程在本节点分配对象 | 堆能放进**单个**节点时 |
+| `-XX:+UseNUMAInterleaving` | 把大堆按页交错铺到所有节点 | 堆**大于**单节点容量,吞吐优先 |
+| `-XX:ActiveProcessorCount=N` | 告诉 JVM"只有 N 个 CPU",避免 GC/ForkJoin 线程按整机核数膨胀 | 绑核或容器环境 |
+
+具体支持哪种组合取决于 JDK 版本和垃圾收集器(Parallel GC、G1 在较新版本中提供 NUMA 感知),**不要照抄参数就以为生效了**,用 `-XX:+PrintFlagsFinal` 和 `numastat -p` 验证:
+
+```bash
+# 先确认这个 JDK 到底支不支持 UseNUMA
+java -XX:+UseNUMA -XX:+PrintFlagsFinal -version 2>&1 | grep -i usenuma
+
+# 场景 A:堆小于单节点内存,追求最低延迟 —— CPU 和内存都死绑 node0
+numactl --cpunodebind=0 --membind=0 \
+  java -XX:+UseNUMA -XX:ActiveProcessorCount=16 \
+       -Xms32g -Xmx32g -jar app.jar
+
+# 场景 B:堆超过单节点内存 —— 交错铺开,用两套内存控制器换带宽
+numactl --interleave=all \
+  java -XX:+UseNUMAInterleaving -XX:ActiveProcessorCount=64 \
+       -Xms256g -Xmx256g -jar app.jar
+
+# 验证:看 JVM 进程的内存是不是真的按预期分布
+numastat -p $(pgrep -f 'java.*app.jar')
+```
+
+> 容器里还要留意 `-XX:+UseContainerSupport`(JDK 10+ 默认开启),它让 JVM 读取 cgroup 的 CPU/内存限额;但如果只限制了 `cpuset.cpus` 而没限制 `cpuset.mems`,堆照样会漂到别的节点,这就是第九章要讲的问题。
+
+### 7.8 Python 应用:标准库绑核 + ctypes 调 mbind
+
+Python 的 `os.sched_setaffinity()` 直接封装了系统调用,绑核很简单;内存策略没有标准库封装,需要借助 `ctypes` 调用 libc 的 `mbind`。下面这段代码同样自包含:
+
+```python
+#!/usr/bin/env python3
+"""app_bind.py —— Python 进程内绑核 + mbind 绑内存 + 首触验证
+运行:python3 app_bind.py 0       (参数是目标 NUMA 节点号,默认 0)
+验证:另开终端执行 taskset -pc <PID> 与 numastat -p <PID>
+"""
+import ctypes          # 调用 libc 中的 mbind(内核系统调用的 C 封装)
+import os              # os.sched_setaffinity / os.sysconf
+import sys             # 读取命令行参数
+
+MPOL_BIND = 2          # Linux 内存策略常量:硬绑定到指定节点
+MPOL_MF_STRICT = 1     # 标志:若区间内已有页不在目标节点,直接报错
+
+def cpus_of_node(node):
+    """读 sysfs,把 '0-47,96-143' 这样的 CPU 列表展开成整数集合"""
+    with open(f"/sys/devices/system/node/node{node}/cpulist") as f:
+        text = f.read().strip()
+    cpus = set()
+    for part in text.split(","):             # 按逗号拆开每一段
+        if "-" in part:
+            a, b = map(int, part.split("-")) # 区间两端
+            cpus.update(range(a, b + 1))     # 展开成逐个 CPU 编号
+        elif part:
+            cpus.add(int(part))              # 单个 CPU 编号
+    return cpus
+
+def main():
+    node = int(sys.argv[1]) if len(sys.argv) > 1 else 0
+    page = os.sysconf("SC_PAGE_SIZE")        # 系统页大小,通常 4096
+    length = 128 * 1024 * 1024               # 128MB 演示缓冲区
+    length = (length // page) * page         # 取整到整页,方便逐页首触
+
+    # 第 1 步:绑定 CPU(pid=0 表示当前线程,之后新建线程会继承)
+    os.sched_setaffinity(0, cpus_of_node(node))
+
+    # 第 2 步:申请缓冲区并做页对齐(mbind 要求起始地址必须页对齐)
+    raw = (ctypes.c_ubyte * (length + page))()          # 多申请一页留作对齐余量
+    base = ctypes.addressof(raw)                        # 取真实起始地址
+    aligned = (base + page - 1) & ~(page - 1)           # 向上取整到页边界
+    buf = (ctypes.c_ubyte * length).from_address(aligned)  # 在对齐地址建立数组视图
+
+    mask = ctypes.c_ulong(1 << node)         # 节点位图:第 node 位为 1
+    libc = ctypes.CDLL("libc.so.6", use_errno=True)
+    ret = libc.mbind(
+        ctypes.c_void_p(aligned),            # 起始地址(已页对齐)
+        ctypes.c_size_t(length),             # 字节长度
+        ctypes.c_int(MPOL_BIND),             # 策略:硬绑定
+        ctypes.byref(mask),                  # 节点位图的指针
+        ctypes.c_ulong(node + 1),            # 位图有效位数 = 最大节点号 + 1
+        ctypes.c_uint(MPOL_MF_STRICT),       # 标志:严格检查
+    )
+    if ret != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err), "mbind")
+
+    # 第 3 步:逐页首触,触发缺页并按策略落位
+    for off in range(0, length, page):
+        buf[off] = 1
+    print(f"pid={os.getpid()} 已绑到 node {node},首触 {length // (1024*1024)} MB 完成")
+    input("按回车退出,期间可用 numastat -p 观察落点...")
+
+if __name__ == "__main__":
+    main()
+```
+
+### 7.9 选型对照:我到底该改哪里
+
+| 你的情况 | 改动位置 | 具体做法 |
+| --- | --- | --- |
+| 单实例服务,想整体放一个节点 | 启动脚本 | `numactl --cpunodebind=0 --membind=0 ./app` |
+| 多个同类实例(如 2 个 Nginx) | 启动脚本 | 实例 A 绑 node0、实例 B 绑 node1 |
+| 网卡收包延迟高 | 中断 + 线程 | 按 `local_cpulist` 绑中断与消费线程到同侧 |
+| 进程内少数线程要独占核 | 应用代码 | `LockOSThread` / `pthread_setaffinity_np` + `sched_setaffinity` |
+| 程序自己管理大块缓冲区 | 应用代码 | `malloc → mbind → 各线程首触自己的段` |
+| Go/Java 服务不想改代码 | 启动脚本 + 运行时参数 | `numactl` + `GOMAXPROCS` / `-XX:+UseNUMA` |
+| 跑在容器/K8s 里 | 编排层 | `cpuset.cpus` 与 `cpuset.mems` 成对设置,见第九章 |
+
+---
+
+## 八、调度隔离与 cpuset 进阶:绑核不等于独占
+
+### 8.1 三层约束取交集,不是叠加
+
+新手常以为 `isolcpus=16-31` 配好之后,业务绑到 16-31 就自动独占了。其实**亲和性、cgroup cpuset、内核隔离是三套独立机制**:
+
+```mermaid
+flowchart LR
+    subgraph A["约束 1 · cgroup cpuset"]
+        CS["cpuset.cpus = 0-15<br/>cpuset.mems = 0"]
+    end
+    subgraph B["约束 2 · 进程亲和性"]
+        AF["sched_setaffinity<br/>= 8-23"]
+    end
+    subgraph C["约束 3 · 内核调度隔离"]
+        ISO["isolcpus / nohz_full<br/>= 16-31"]
+    end
+    CS --> AND1(("取交集"))
+    AF --> AND1
+    AND1 --> R["线程最终只能在<br/>CPU 8-15 上运行"]
+    R --> AND2(("再核对<br/>隔离范围"))
+    ISO --> AND2
+    AND2 --> OUT["要独占 16-31:<br/>cpuset 与亲和性都必须包含 16-31<br/>否则会被挡在门外"]
+    style AND1 fill:#e6efeb,stroke:#1b6355
+    style AND2 fill:#e6efeb,stroke:#1b6355
+```
+
+规则一句话:**cpuset 和亲和性是"允许集合",求交集;isolcpus/nohz_full 是"把别人赶走",它不会给你加权限。** 想让业务独占某几个核,必须同时满足:① 把这些核从系统调度器摘出去;② 容器的 cpuset 包含它们;③ 业务的亲和性指向它们。
+
+### 8.2 三个内核启动参数,各管一件事
+
+| 参数 | 通俗解释 | 解决什么问题 |
+| --- | --- | --- |
+| `isolcpus=16-31` | 告诉内核:"默认别把普通进程调度到这些核上" | 减少无关任务打扰(但中断仍可能来) |
+| `nohz_full=16-31` | 这些核上只有一个可运行任务时,关掉周期性时钟中断 | 消除每秒约 1000 次的时钟 tick 打断 |
+| `rcu_nocbs=16-31` | 把这些核上的 RCU 回调交给别的核处理 | 避免 RCU 回调在业务核上突然执行 |
+
+在 GRUB 的内核行追加(不同发行版配置文件位置不同,以 `grubby` 或 `/etc/default/grub` 为准):
+
+```bash
+# 示例:16-31 号核留给低延迟业务;0-15 处理普通任务与 RCU 回调
+# 注意 isolcpus 与 nohz_full 的核范围要一致,且至少留 1 个核给 housekeeping
+grubby --update-kernel=ALL --args="isolcpus=16-31 nohz_full=16-31 rcu_nocbs=16-31"
+# 或用 GRUB:编辑 /etc/default/grub 的 GRUB_CMDLINE_LINUX,然后
+grub2-mkconfig -o /boot/grub2/grub.cfg     # RHEL/CentOS
+# update-grub                              # Debian/Ubuntu
+# 修改后需要重启生效;用 cat /proc/cmdline 核对
+```
+
+> **别乱用**:`nohz_full` 需要满足"单任务独占 + 无未屏蔽的定时器 + 无中断"才能真正安静,配错了反而引入额外的延迟。只有 DPDK、高频交易、实时音视频这类场景才值得折腾,改完务必压测 P99.9。
+
+### 8.3 cgroup v2 的 cpuset.cpus.partition:把核真正圈起来
+
+cgroup v2 提供了 `cpuset.cpus.partition`,可以把一组 CPU 声明为"专属分区",父 cgroup 的进程不再进入,比单纯写 `cpuset.cpus` 更严格。分区有两种角色:`root`(自己划出一块地盘)和 `member`(从父分区里独立出来的一块地盘):
+
+```bash
+# 假设 cgroup v2 已挂载在 /sys/fs/cgroup,整机 CPU 为 0-31、节点为 0-1
+mkdir -p /sys/fs/cgroup/work /sys/fs/cgroup/work/lowlatency
+# 第一步:父组先声明为 root 分区,并只保留 0-15,把 16-31 让出来
+echo "root"  > /sys/fs/cgroup/work/cpuset.cpus.partition
+echo "0-15"  > /sys/fs/cgroup/work/cpuset.cpus
+echo "0-1"   > /sys/fs/cgroup/work/cpuset.mems
+# 第二步:子组拿到 16-31,并声明为 member 分区(彻底独立)
+echo "16-31" > /sys/fs/cgroup/work/lowlatency/cpuset.cpus
+echo "0"     > /sys/fs/cgroup/work/lowlatency/cpuset.mems
+echo "member" > /sys/fs/cgroup/work/lowlatency/cpuset.cpus.partition
+# 第三步:查看状态:期望显示 member,而不是 invalid
+cat /sys/fs/cgroup/work/lowlatency/cpuset.cpus.partition
+echo $$ > /sys/fs/cgroup/work/lowlatency/cgroup.procs   # 把当前 shell 加进去验证
+```
+
+如果显示 `invalid`,通常是父分区的 `cpuset.cpus` 还包含这些核(地盘重叠),或者父组没有先声明 `root` 分区。注意 `cpuset.cpus.effective` 是**只读**文件,用来查看结果,不要往里写。
+
+### 8.4 实时优先级与中断线程化
+
+绑核解决"跑在哪",优先级解决"谁先跑"。低延迟服务里两者常常一起用:
+
+```bash
+# 看中断对应的内核线程(内核启用了 threaded IRQ 时才有)
+ps -eLo pid,comm,psr,pri | grep 'irq/.*eth0'
+
+# 给应用主线程设 SCHED_FIFO 实时调度优先级 80(需要 root 或 CAP_SYS_NICE)
+chrt -f -p 80 $(pgrep -f './lowlatency_app' | head -1)
+
+# 给网卡中断线程设更高优先级 90,保证收包不被普通任务抢占
+chrt -f -p 90 $(pgrep -f 'irq/45-eth0' | head -1)
+
+# 核对当前策略
+chrt -p $(pgrep -f './lowlatency_app' | head -1)
+```
+
+> 实时优先级用多了很危险:一个 `SCHED_FIFO` 任务如果死循环且核上没留退路,可能把整个系统卡死。**务必配合 `ulimit -r` 限制、保留 housekeeping 核、并留有看门狗**,不要在生产环境一上来就给大量线程设实时优先级。
+
+### 8.5 低延迟部署核对清单
+
+| 检查项 | 命令 | 达标标准 |
+| --- | --- | --- |
+| CPU 与内存同节点 | `numastat -p PID` | `other_node` 接近 0 |
+| 没绑到超线程兄弟 | `lscpu -e=CPU,NODE,SOCKET,CORE` | 同一 CORE 号只用一个逻辑 CPU |
+| 容器 cpuset 成对 | `cat .../cpuset.cpus{,.mems}.effective` | mems 不是"全部节点" |
+| 网卡中断在同侧 | `cat /sys/class/net/eth0/device/local_cpulist` + `/proc/interrupts` | 中断落在 local_cpulist 内 |
+| irqbalance 不打架 | `systemctl is-active irqbalance` | 手工绑中断时应停止或配置排除 |
+| 自动页迁移已评估 | `cat /proc/sys/kernel/numa_balancing` | 延迟敏感型建议设 0 |
+| 时钟 tick 已隔离 | `cat /proc/cmdline` 查 `nohz_full` | 仅极致低延迟场景需要 |
+| P99.9 有基线 | 压测报告 | 优化前后同负载对比 |
+
+---
+
+## 九、容器与 Kubernetes 里的 NUMA
+
+### 9.1 cpuset 的两个文件必须一起设
 
 cgroup 的 cpuset 控制器有两个关键文件:
 
@@ -1158,7 +1716,7 @@ cat /sys/fs/cgroup/mysvc/cpuset.cpus.effective
 cat /sys/fs/cgroup/mysvc/cpuset.mems.effective
 ```
 
-### 7.2 Docker 的坑
+### 9.2 Docker 的坑
 
 ```bash
 docker run --cpuset-cpus="0-15" myimage            # ← 只限制了 CPU
@@ -1167,7 +1725,7 @@ docker run --cpuset-cpus="0-15" --cpuset-mems="0" myimage   # ← 这才是对�
 
 `--cpuset-mems` 这个参数**极少有人写**。默认不写,容器就能用所有节点内存。这是容器化服务在双路机器上性能不稳的常见原因之一。
 
-### 7.3 Kubernetes:CPU Manager + Topology Manager
+### 9.3 Kubernetes:CPU Manager + Topology Manager
 
 K8s 层面要两个组件配合:
 
@@ -1200,7 +1758,7 @@ systemReserved:
 | `restricted` | 满足不了就拒绝,但允许非独占 Pod | 推荐 |
 | `single-numa-node` | **必须全部资源在一个 node,否则拒绝调度** | 延迟极致敏感 |
 
-### 7.4 一个真正能生效的 Pod 写法
+### 9.4 一个真正能生效的 Pod 写法
 
 关键:**必须 Guaranteed QoS**(requests == limits),否则 Pod 会掉进共享池,Topology Manager 根本不看它。
 
@@ -1240,7 +1798,7 @@ kubectl get pod numa-pinned-app -o yaml | grep -A3 annotations
 
 如果 `cpuset.mems.effective` 是 `0-1`(两个节点),说明 NUMA 亲和**没有生效**,尽管 CPU 已经独占。
 
-### 7.5 五个常见失配
+### 9.5 五个常见失配
 
 | 现象 | 原因 | 修法 |
 | --- | --- | --- |
@@ -1250,13 +1808,21 @@ kubectl get pod numa-pinned-app -o yaml | grep -A3 annotations
 | GPU Pod 的 CPU 在另一个 node | 设备插件没报拓扑 | 用支持 NUMA 的 device plugin |
 | 改了配置不生效 | kubelet 需要重启,且只影响新 Pod | 滚动重建 Pod |
 
+### 9.6 两个容易忽略的 K8s 细节
+
+**第一,Topology Manager 只看 Guaranteed QoS 的 Pod。** 如果 Pod 里多个容器(尤其是 sidecar)中有一个没写全 requests/limits,整个 Pod 会变成 Burstable,CPU Manager 就不会给它独占核,Topology Manager 的对齐也跟着失效。**一个服务网格 sidecar 就能把整套 NUMA 对齐搞黄**,排查时先看 `kubectl get pod -o jsonpath='{.status.qosClass}'`。
+
+**第二,独占核与整机预留要算清楚。** `reservedSystemCPUs` 里的核专门留给系统和 kubelet;操作系统启动参数 `isolcpus` / `nohz_full` 的范围要与 `reservedSystemCPUs` 错开规划,别让 K8s 把低延迟业务调度到 housekeeping 核上,或把系统进程挤到业务独占核上。
+
+更大规模集群还可以在调度层引入 NUMA 感知能力(例如 Kubeadm/Kubernetes 的 Node Resource Topology / NUMA-aware Scheduler 相关特性与厂商设备插件的拓扑上报),但**先把 kubelet 层的 CPU Manager + Topology Manager 配对**,收益已经覆盖绝大多数场景。
+
 ---
 
-## 八、可运行代码:把上面的数字复现出来
+## 十、可运行代码:把上面的数字复现出来
 
 三段代码,一段测延迟、一段验 first-touch、一段做巡检。
 
-### 8.1 测量本地 vs 远端的内存延迟
+### 10.1 测量本地 vs 远端的内存延迟
 
 原理:构造一条**指针追逐链**(每个节点的值指向下一个位置,顺序被打乱),让 CPU 完全无法预测和预取,每一步都是真实的缓存缺失。这是业界标准的 "pointer chase" 测延迟方法。
 
@@ -1404,7 +1970,7 @@ node 1 本地延迟: 101.27 ns/次
 
 跨节点会是 150~190ns。**如果两者差距很小(< 10%)**,说明这台机器的节点距离很近(比如片内多 die),或者 BIOS 里 NPS/SNC 设成了 1,跨节点其实走了同一条片内通路。
 
-### 8.2 验证 first-touch:线程在哪个节点,页就落在哪
+### 10.2 验证 first-touch:线程在哪个节点,页就落在哪
 
 ```c
 /* first_touch.c —— 演示 first-touch 策略
@@ -1482,7 +2048,7 @@ int main(void)
 
 对比实验:把 `numa_run_on_node()` 那两行注释掉再跑一次,会发现**两个节点各落一半**——因为两个线程被调度器随机放到两颗 CPU 上,谁先触碰谁就"顺手"占了。这正是 first-touch 不可控的地方:**不绑的时候,落点是随机的**。
 
-### 8.3 一键巡检:打印拓扑 + 外设归属 + 建议命令
+### 10.3 一键巡检:打印拓扑 + 外设归属 + 建议命令
 
 ```bash
 #!/usr/bin/env bash
@@ -1559,9 +2125,9 @@ numactl --show 2>/dev/null || true
 
 跑完这份输出,你就能回答三个问题:**我该绑哪几个核?网卡在谁那边?内存该绑哪个节点?**
 
-### 8.4 一个真实的对比实验
+### 10.4 一个真实的对比实验
 
-在双路机器上,用 8.1 的程序做四组对照(每组的含义见 6.2 的表):
+在双路机器上,用 10.1 的程序做四组对照(每组的含义见 6.2 的表):
 
 ```bash
 # 基线:什么都不绑
@@ -1590,7 +2156,247 @@ numactl --interleave=all ./server
 
 ---
 
-## 九、反直觉现象与坑清单
+## 十一、进阶补充:页的种类、CXL 与内存分层
+
+### 11.1 不是所有内存页都听你指挥:三种页的差异
+
+前面讲的 first-touch 和 `mbind`,主要针对的是**匿名页**(程序 `malloc` / `new` 出来、没有文件对应的内存)。真实系统里还有另外两类页,行为完全不同:
+
+| 页类型 | 典型来源 | 落点怎么决定 | 调优要注意什么 |
+| --- | --- | --- | --- |
+| 匿名页 anonymous | `malloc`、`new`、线程栈 | first-touch 或 `mbind` / `set_mempolicy` | 最可控,前面所有方法都适用 |
+| 文件页 page cache | `read()` 文件、mmap 文件 | 由**触发读入的那个任务**的策略决定,但页缓存是全局共享的 | 两个节点上的进程读同一文件,总有一方远端;可用 `numactl --interleave` 或按进程拆文件 |
+| 共享内存 shared | `mmap(MAP_SHARED)`、`/dev/shm`、SysV SHM、tmpfs | **谁先写谁决定**,之后所有进程共享这一份物理页 | 生产者与消费者若不在同一节点,消费者必然远端读;生产者绑到消费者所在节点 |
+
+一个常见的隐蔽问题:**多进程之间通过 `/dev/shm` 或 mmap 共享大块数据**。生产者跑在 node0,先写了共享内存,于是页全落在 node0;消费者跑在 node1,每次读都是远端。修法不是去绑消费者,而是**让绑在 node0 的生产者也搬到 node1,或者让两边都绑到同一个节点**。
+
+### 11.2 CXL 与内存分层:以后"远端"不只是慢一点
+
+传统 NUMA 里,远端内存仍然接口一致、只是慢 1.6~2 倍。而随着 **CXL**(一种把内存通过 PCIe 类总线扩展出来的互连标准)和持久化内存 PMEM 的普及,服务器开始出现**速度差距更大的内存层**:
+
+- DDR5 本地 DRAM:约 90~110 ns
+- 另一颗 socket 的 DDR5:约 150~190 ns
+- CXL 扩展内存 / PMEM:可能几百纳秒甚至更高,但容量大、每 GB 更便宜
+
+Linux 从 5.15 起支持 **memory tiering(内存分层)**:内核把慢节点标记为低层级,自动把长期没访问的"冷页"往下迁移(demotion),把热页留在快速 DRAM:
+
+```bash
+# 查看是否开启自动降级(把冷页搬到慢速节点)
+cat /sys/kernel/mm/numa/demotion_enabled
+echo 1 > /sys/kernel/mm/numa/demotion_enabled    # 需要较新内核
+
+# 观察分层:内核把节点按距离/类型分成不同 tier
+for t in /sys/devices/system/node/node*/tier; do echo "$t = $(cat $t)"; done
+
+# 观察距离表:CXL 节点的距离数值通常明显大于本地与跨 socket
+numactl --hardware | tail -10
+```
+
+两个新现象要提前知道:
+
+1. **可能出现"没有 CPU 的 NUMA 节点"**。插了 CXL 内存扩展卡后,`numactl -H` 里会出现 `node 2 cpus:` 为空、只有 `size` 的节点。这时 `--cpunodebind=2` 必然报错,但 `--membind=2` 是合法的——你可以让 CPU 留在 node0,只把冷数据放到 node2。
+2. **软优先策略变得更重要**。较新的内核与 `numactl` 支持 `MPOL_PREFERRED_MANY`(`numactl --preferred-many=0,1`),意思是"优先在这几个快节点里分配,都满了再溢出到慢节点"。相比 `MPOL_BIND` 的硬约束,它更适合分层内存。
+
+> 如果你的机器还没配 CXL,这一节可以只当背景知识。但**"节点不一定有 CPU""节点速度不一定只差 2 倍"**这两条,会越来越常出现在新服务器上。
+
+### 11.3 大页与 THP:延迟和粒度的两难
+
+第四章提过大页按节点预分配,这里补一个决策视角:
+
+| 选择 | 延迟 | 迁移成本 | 适合 |
+| --- | --- | --- | --- |
+| 4KB 普通页 | 略高(TLB 压力更大) | 低,内核容易搬 | 通用服务、对象大小不一 |
+| THP 透明大页(2MB) | 稳定时更好 | **高**,2MB 一起搬 | 大块顺序访问(数据库、JVM 堆) |
+| 显式 hugetlbfs | 最好,且无换出 | 需要手工按节点预分配 | DPDK、Oracle SGA、极致低延迟 |
+
+**THP + 自动 NUMA 迁移是最容易出毛刺的组合**:一个 2MB 大页被两个节点的线程同时访问,内核想搬它就得拷贝 2MB 并让所有引用它的核做 TLB 失效,代价是普通页的 512 倍。延迟敏感型服务的常见组合是:`numa_balancing=0` + 显式 `mbind` + 按节点预留 hugepages。
+
+### 11.4 云上虚拟机的 vNUMA 核对清单
+
+在公有云上你摸不到物理插槽,但依然可以确认 vNUMA 有没有暴露:
+
+```bash
+# 1. guest 里看到几个 NUMA 节点?每个节点几个 vCPU、多少内存?
+numactl --hardware
+
+# 2. vCPU 的拓扑(有没有超线程、是否跨 socket 分布)
+lscpu -e=CPU,NODE,SOCKET,CORE
+
+# 3. 内核是否真的从固件拿到了 SRAT/SLIT 表
+dmesg | grep -i -E "SRAT|SLIT|NUMA" | head -20
+```
+
+三种结果对应三种做法:
+
+| guest 里看到 | 含义 | 你该做什么 |
+| --- | --- | --- |
+| 1 个 node,少量 vCPU | 小规格 VM,通常落在一个物理节点上 | 不用折腾 NUMA,把精力放在应用本身 |
+| 2 个及以上 node | vNUMA 已暴露,可对齐 | 按 node 绑核绑内存,和物理机一样操作 |
+| 1 个 node 却有很多 vCPU | UMA 暴露,vNUMA 被隐藏 | **guest 内绑核几乎无效**,优化要在宿主机/云厂商侧做,或换更大规格/开启 vNUMA 拓扑暴露 |
+
+---
+
+## 十二、观测与诊断进阶:从"怀疑"到"确认"
+
+### 12.1 perf:定位到具体的代码行与缓存行
+
+第五章的 `perf stat` 能告诉你"远端访存有多少",`perf mem` 和 `perf c2c` 则能告诉你"是哪行代码、哪个变量":
+
+```bash
+# 采样内存访问,区分本地/远端(需要 CPU 支持,不同平台事件名不同)
+perf mem record -a -- ./app
+perf mem report --sort=mem,sym,off --stdio | head -40
+
+# 查缓存行争用(跨节点的伪共享、锁竞争在 perf c2c 里非常直观)
+perf c2c record -a -- ./app
+perf c2c report --stdio | head -60
+```
+
+看 `perf c2c` 时重点找 **Remote HITM** 这一列:HITM 表示"数据在其他核的缓存里而且是脏的,必须跨节点把所有权抢过来"。如果某个变量的 Remote HITM 占比很高,说明两个节点的核在来回抢同一行缓存,解法是 per-node 计数副本或缓存行填充(padding)。
+
+### 12.2 追踪自动页迁移
+
+如果怀疑 `numa_balancing` 在制造抖动,可以直接看它的 tracepoint:
+
+```bash
+# 确认内核有没有相关tracepoint
+perf list | grep -i numa_balancing
+
+# 实时观察页迁移事件(包括源节点、目标节点)
+perf trace -e sched/numa_balancing:* -a
+```
+
+真出现大量迁移,先对比 P99.9 延迟曲线和迁移时间点是否重合;重合就关掉 `numa_balancing` 或改显式绑定。
+
+### 12.3 判断"到底是不是 NUMA 的锅":四步排除法
+
+| 步骤 | 动作 | 结论怎么下 |
+| --- | --- | --- |
+| ① 看拓扑 | `numactl -H` 只有 1 个 node | 不是 NUMA 问题,别继续查了 |
+| ② 看落点 | `numastat -p PID`,算 `other_node / (local_node + other_node)` | 低于 5% 基本可以排除 NUMA;高于 20% 基本就是它 |
+| ③ 看外部 | `cat /sys/class/net/eth0/device/local_cpulist` 对照中断分布 | 内存没问题但网络慢,多半是中断/DMA 错侧 |
+| ④ 做对照 | 同一负载分别跑 `numactl --interleave=all` 与 `--cpunodebind=0 --membind=0` | 两组差异大 → NUMA 是瓶颈;差异小 → 瓶颈在别处(锁、IO、GC) |
+
+### 12.4 压测方法论:别被"快了 30%"骗了
+
+NUMA 调优最容易出现的假象是**测一次就下结论**。固定这套流程:
+
+1. **先 warming**:JIT、页缓存、连接池预热完再开始计数,否则冷启动会污染结果。
+2. **固定负载**:请求量、并发度、数据集大小完全一致,只改绑定方式这一个变量。
+3. **至少 3 次取中位数**:同时记录吞吐、P50、P99、P99.9,以及 `numastat -p` 的 `other_node` 增量(注意是**差值**,不是累计值)。
+4. **同时看 CPU 利用率**:如果绑核后吞吐提升但 CPU 利用率没变,可能是用上了更快的本地带宽;如果吞吐提升是因为少用了一半核,要拿"每核吞吐"重新比。
+5. **进步就留下,没进步就回滚**:NUMA 调优不是越复杂越好,加了一堆参数却没数据支撑,只会让后续排障更痛苦。
+
+---
+
+## 十三、端到端实战:双路服务器上的一套完整方案
+
+把前面所有章节串成一个真实场景,方便你照着抄。
+
+### 13.1 场景
+
+一台双路服务器(2 个 socket、每 socket 48 逻辑核、共 2×256GB 内存),跑一个高并发 Go/Java 服务:监听一块插在 socket 0 上的 25G 网卡,工作集约 100GB(能放进单个节点),要求 P99 尽量低且稳定。
+
+### 13.2 架构图:让"网卡—中断—线程—内存"全在同一侧
+
+```mermaid
+flowchart TB
+    subgraph S0["Socket 0 · NUMA Node 0:业务与网卡同侧"]
+        NIC["25G 网卡<br/>PCIe 挂在本 socket<br/>local_cpulist = 0-47"]
+        IRQ["RSS 多队列中断<br/>smp_affinity_list<br/>绑到 CPU 0-15"]
+        RX[("_rx 环形缓冲区<br/>DMA 内存落在 node0")]
+        APP["应用工作线程<br/>cpuset.cpus = 0-31<br/>cpuset.mems = 0"]
+        HEAP[("工作集 100GB<br/>mbind / first-touch<br/>全部落在 node0")]
+        NIC -.DMA 写包.-> RX
+        NIC -->|MSI-X 中断| IRQ
+        IRQ -->|唤醒| APP
+        APP -->|本地读 约 100ns| HEAP
+        RX --> APP
+    end
+
+    subgraph S1["Socket 1 · NUMA Node 1:留给第二个实例或后台任务"]
+        BG["第二个实例 / 离线任务<br/>cpuset.cpus = 48-79<br/>cpuset.mems = 1"]
+        HEAP1[("它自己的内存<br/>全部落在 node1")]
+        BG -->|本地读| HEAP1
+    end
+
+    UPI(("UPI 互联<br/>理想状态下<br/>几乎无跨节点流量"))
+    S0 <-->|"只有第二个实例与<br/>node0 后台任务偶尔通信"| UPI
+    UPI <--> S1
+```
+
+这张图的关键不是"绑得多复杂",而是**所有频繁打交道的东西都在 Node 0**:网卡 DMA 写的内存、处理中断的核、跑业务线程、以及 100GB 工作集。Node 1 并不闲着,可以跑第二个实例,把整机两半各自用满。
+
+### 13.3 部署时序图:从开机到第一个包被处理
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant BOOT as 运维 / systemd
+    participant K as 内核
+    participant NIC as 网卡驱动
+    participant APP as 应用进程
+    participant RAM0 as Node 0 内存
+
+    BOOT->>K: ① 停掉 irqbalance,确认网卡 local_cpulist
+    K-->>BOOT: 网卡在 node0,本地 CPU 0-47
+    BOOT->>K: ② 把 16 个 RSS 队列中断绑到 CPU 0-15
+    NIC->>RAM0: ③ 驱动分配的 rx 缓冲区落在 node0
+    BOOT->>K: ④ 设 cgroup cpuset.cpus=0-31、cpuset.mems=0
+    BOOT->>APP: ⑤ numactl --cpunodebind=0-31 --membind=0 启动服务
+    APP->>K: ⑥ sched_setaffinity + mbind(工作集, node0)
+    APP->>RAM0: ⑦ 各工作线程首触自己负责的数据段
+    Note over RAM0: 100GB 全部落在 node0
+    NIC->>K: ⑧ 收到数据包,发 MSI-X 中断到 CPU 0-15
+    K->>APP: ⑨ 同节点核唤醒应用线程
+    APP->>RAM0: ⑩ 全程本地访问,无 UPI 跨节点流量
+    Note over APP,RAM0: 验收:numastat -p 的 other_node ≈ 0<br/>P99 稳定且低于基线
+```
+
+### 13.4 落地命令清单
+
+```bash
+# 1. 摸底
+numactl --hardware
+cat /sys/class/net/eth0/device/numa_node
+cat /sys/class/net/eth0/device/local_cpulist
+grep eth0 /proc/interrupts | head -20
+
+# 2. 中断绑到网卡同侧(先停 irqbalance,避免它改回去)
+systemctl stop irqbalance && systemctl disable irqbalance
+for irq in $(grep eth0 /proc/interrupts | awk -F: '{gsub(/ /, "", $1); print $1}'); do
+    echo 0-15 > /proc/irq/$irq/smp_affinity_list
+done
+
+# 3. 容器/进程层同时限制 CPU 和内存节点
+mkdir -p /sys/fs/cgroup/svc0
+echo "0-31" > /sys/fs/cgroup/svc0/cpuset.cpus
+echo "0"    > /sys/fs/cgroup/svc0/cpuset.mems
+echo $$     > /sys/fs/cgroup/svc0/cgroup.procs
+
+# 4. 启动应用(外层 numactl 管住 CPU 与内存,应用层只需保证"谁用谁首触")
+numactl --physcpubind=0-31 --membind=0 \
+  env GOMAXPROCS=32 ./your_service
+
+# 5. 验收
+numastat -p $(pgrep your_service)
+grep eth0 /proc/interrupts | head -20     # 确认计数只在 0-15 增长
+```
+
+### 13.5 四组对照实验(证明到底有没有变好)
+
+| 组别 | 启动方式 | 预期现象 |
+| --- | --- | --- |
+| A 基线 | 不绑 | `other_node` 偏高,P99 抖动 |
+| B 只绑核 | `--cpunodebind=0` | 线程钉住但内存仍可能在对侧,**可能更慢** |
+| C 三层对齐 | 中断 + CPU + 内存全在 node0 | `other_node ≈ 0`,P99 明显下降 |
+| D 双实例 | 实例 A 绑 node0、实例 B 绑 node1 | 整机两个节点都跑满,总吞吐最高 |
+
+**如果 C 比 A 没改善**,先别怀疑 NUMA 理论,按顺序查:① `numastat -p` 的 `other_node` 是不是真的降了;② 中断是不是还在远端核;③ 瓶颈是不是其实在锁、GC 或下游存储。**NUMA 优化只解决"位置"问题,不解决所有性能问题。**
+
+---
+
+## 十四、反直觉现象与坑清单
 
 这一节是踩过坑之后才会写出来的东西,建议逐条对照自查。
 
@@ -1635,11 +2441,23 @@ guest 里绑核,hypervisor 可能把你绑到任意物理核。**只在 guest �
 **12. "NUMA 感知"的库不一定真感知**
 `-XX:+UseNUMA`、`numa_alloc` 这些要用对才有用。判断标准很简单:**跑起来之后 `numastat -p` 的内存分布是不是真的散开了**。没散开就是没生效。
 
+**13. `sched_setaffinity(0, ...)` 绑的是线程,不是进程**
+在多线程程序里只绑主线程,其他线程照样满机器跑。`pid=0` 的语义是"当前线程",要绑别的线程得传 TID;更稳妥的办法是用外层 `numactl`,让所有线程自动继承。
+
+**14. 先触碰再 `mbind` = 白绑**
+`mbind` 默认只对**之后**触发缺页的页生效,已落位的页不会自动搬。正确顺序是 `malloc → mbind → 首触`;事后补救要显式加 `MPOL_MF_MOVE`,或用 `move_pages` 指定目标节点搬迁。
+
+**15. Go 里绑完核不 `LockOSThread` = 白绑**
+goroutine 会被调度器搬到别的 OS 线程上,亲和性是 OS 线程的属性。要线程级绑核,必须 `runtime.LockOSThread()` 之后再调 `sched_setaffinity`。
+
+**16. `isolcpus` 不能给你加权限**
+它能把普通进程赶走,却不能绕开 cgroup cpuset 和进程亲和性的交集限制。要让业务独占某几个核,cpuset、亲和性、内核隔离三处必须同时指向它们(见第八章)。
+
 ---
 
-## 十、总结:七句话 + 一页速查
+## 十五、总结:十句话 + 一页速查
 
-**七句话**
+**十句话**
 
 1. NUMA 的本质是**访问速度跟位置绑定**:本地约 100ns,远端约 170ns,带宽还要共享一条互联。
 2. 每个 socket 有自己的内存控制器和内存条,**跨 socket 只有一条共享通道**——这是所有问题的物理根源。
@@ -1648,6 +2466,9 @@ guest 里绑核,hypervisor 可能把你绑到任意物理核。**只在 guest �
 5. 只绑核不绑内存,**可能比不绑更慢**——因为线程被钉死在数据对面,连翻盘机会都没有。
 6. 延迟敏感用 `--membind` 死绑;带宽敏感用 `--interleave=all`;**先测基线,再改参数。**
 7. 优化完必须验证:**`numastat -p` 的 `other_node` 要接近 0**;不为 0 就说明还有跨节点流量。
+8. 能外层 `numactl` 就别改代码;真要在代码里绑,记住 **`pid=0` 是当前线程、`mbind` 要在首触之前、Go 要配 `LockOSThread`**。
+9. 亲和性只是"允许集合",真正独占还要看 **cgroup cpuset 的交集**与 `isolcpus`/`nohz_full` 的隔离范围。
+10. 新硬件上节点不再只有"远近"两种:**共享内存、文件页、CXL 慢节点、容器 cpuset** 都会改变落点,唯一可靠的判断方式仍是量出来。
 
 **一页速查**
 
@@ -1671,6 +2492,13 @@ guest 里绑核,hypervisor 可能把你绑到任意物理核。**只在 guest �
 | GPU 拓扑 | `nvidia-smi topo -m` |
 | 容器绑核 + 绑内存 | `docker run --cpuset-cpus=0-15 --cpuset-mems=0 ...` |
 | K8s 严格 NUMA 对齐 | `topologyManagerPolicy: single-numa-node` |
+| 查每页真实落点 | `move_pages(0, n, pages, NULL, status, 0)`(见 7.5 示例) |
+| Go 线程级绑核 | `runtime.LockOSThread()` + `sched_setaffinity`(见 7.6) |
+| Java 堆 NUMA 感知 | `-XX:+UseNUMA` / `-XX:+UseNUMAInterleaving` + `numastat` 验证 |
+| cgroup v2 专属 CPU 分区 | `echo member > .../cpuset.cpus.partition` |
+| 定位跨节点缓存行争用 | `perf c2c record -a -- ./app` |
+| 追踪自动页迁移 | `perf trace -e sched/numa_balancing:* -a` |
+| 查内存分层 / CXL 节点 | `cat /sys/kernel/mm/numa/demotion_enabled` + `numactl -H` |
 
 **最后一句忠告**:NUMA 优化是**测量驱动**的。先跑基线、先看 `numastat`、先确认瓶颈到底在延迟还是在带宽,再动手。**没测过的优化,和没做差不多。**
 
@@ -1678,8 +2506,8 @@ guest 里绑核,hypervisor 可能把你绑到任意物理核。**只在 guest �
 
 ## 参考与延伸
 
-- Linux 内核文档:`Documentation/admin-guide/numastat.rst`、`Documentation/admin-guide/cgroup-v2.rst`(cpuset 章节)
-- `man numactl`、`man numa`(libnuma API)、`man taskset`
+- Linux 内核文档:`Documentation/admin-guide/numastat.rst`、`Documentation/admin-guide/cgroup-v2.rst`(cpuset 章节)、`Documentation/admin-guide/mm/numa_memory_policy.rst`、`Documentation/mm/memory-tiering.rst`(内存分层)
+- `man numactl`、`man numa`(libnuma API)、`man taskset`、`man sched_setaffinity`、`man mbind`、`man move_pages`、`man cpuset`
 - ACPI 规范第 5 章:System Locality Information Table(SLIT)与 SRAT
 - 各厂商服务器调优手册:Intel 的 SNC、AMD 的 NPS 都有官方白皮书,型号不同默认值不同
 - Kubernetes 官方文档:CPU Manager Policy、Topology Manager Policy
