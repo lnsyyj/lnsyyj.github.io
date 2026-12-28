@@ -1,7 +1,7 @@
 ---
 layout: post
 title: PostgreSQL 常用命令速查：连接、建库建表、增删改查与日常运维
-description: 写给零基础用户的 PostgreSQL 常用命令清单，覆盖 psql 连接与元命令、建库建表、增删改查、过滤排序分页、聚合分组、事务与索引、备份恢复和权限排障，配架构图、时序图和一段可直接运行的完整 SQL 脚本。
+description: 写给零基础用户的 PostgreSQL 常用命令清单，覆盖 psql 连接与元命令、建库建表、增删改查、过滤排序分页、聚合分组、事务与索引、shell 直接查询、免密配置、分页器、备份恢复和权限排障，配架构图、时序图和一段可直接运行的完整 SQL 脚本。
 date: 2026-12-23 00:00:00 +0800
 categories: [技术, 数据库]
 tags: [PostgreSQL, psql, SQL, 数据库, 增删改查, 命令行, 备份恢复]
@@ -97,6 +97,116 @@ psql --version
 ```
 
 连上之后，提示符长这样:`mydb=>` 表示普通用户，`mydb=#` 表示超级用户，`mydb->` 表示上一条 SQL 还没写分号、正在等你继续输入。
+
+### 1.1 在 shell 里直接执行 SQL
+
+不想进入交互界面时，用 `-c` 把 SQL 作为参数传给 psql；适合写脚本、放进管道或临时排障:
+
+```bash
+# 执行一条查询：SQL 放在双引号里，SQL 内部的字符串用单引号
+psql -h 127.0.0.1 -p 5432 -U postgres -d mydb -c "SELECT * FROM users LIMIT 10;"
+
+# -At 去掉表头和边框，只输出数据，方便交给 awk、grep 等命令继续处理
+psql -h 127.0.0.1 -p 5432 -U postgres -d mydb -At -c "SELECT count(*) FROM users;"
+
+# 同一次会话执行多条 SQL：写多个 -c；ON_ERROR_STOP=1 表示遇到错误立即停止
+psql -h 127.0.0.1 -p 5432 -U postgres -d mydb -v ON_ERROR_STOP=1 -c "SELECT 1;" -c "SELECT current_database();"
+
+# 执行本地 SQL 文件；脚本里要加 ON_ERROR_STOP=1，出错时返回非零退出码
+psql -h 127.0.0.1 -p 5432 -U postgres -d mydb -v ON_ERROR_STOP=1 -f pg_basics.sql
+
+# 反斜杠元命令也能通过 -c 执行，整条命令要写在同一行
+psql -h 127.0.0.1 -p 5432 -U postgres -d mydb -c "\dt"
+
+# 数据库在 Docker 容器里时，用 docker exec 进容器执行 psql
+docker exec -it pg psql -U postgres -d mydb -c "SELECT * FROM users LIMIT 10;"
+```
+
+注意两点:
+
+- SQL 外层是双引号时，shell 会展开里面的 `$`、反引号等符号；SQL 里有这些字符时，改用单引号包整条 SQL，或者把 SQL 写进 `.sql` 文件用 `-f` 执行。
+- `-c` 里的 SQL 整条写在一行，SQL 本身不需要换行也能执行。
+
+### 1.2 自动输入密码
+
+`psql` 没有“在参数里直接写密码”的选项(`-W` 只是强制弹出密码提示)，也不建议把密码拼进命令历史。常用三种免交互方式:
+
+**方式一：`~/.pgpass` 密码文件(长期推荐)**
+
+```bash
+# 每行格式为 主机:端口:数据库:用户名:密码；例如 127.0.0.1:5432:mydb:postgres:your_password
+printf '127.0.0.1:5432:mydb:postgres:your_password\n' >> ~/.pgpass
+
+# Linux / macOS 必须收紧权限到 600，否则 libpq 会忽略这个文件
+chmod 600 ~/.pgpass
+```
+
+密码里如果有 `:` 或 `\`，要写成 `\:` 和 `\\`；主机、库名、用户名可以用 `*` 通配。配置好后，直接执行原来的 `psql` 命令就不会再提示输入密码。
+
+- Windows 默认读取 `%APPDATA%\postgresql\pgpass.conf`；在 Git Bash 里使用 `~/.pgpass` 时，要额外指定 `PGPASSFILE="$HOME/.pgpass"`。
+- 容器不会读取宿主机的 `~/.pgpass`，容器内要单独配置，或用下面的环境变量传进去。
+
+**方式二：`PGPASSWORD` 环境变量(临时一次)**
+
+```bash
+# 只对当前这条 psql 命令生效；缺点：密码会留在命令历史里
+PGPASSWORD='your_password' psql -h 127.0.0.1 -p 5432 -U postgres -d mydb -c "SELECT 1;"
+
+# 在 Docker 里把 Shell 的 PGPASSWORD 传进容器
+docker exec -e PGPASSWORD="$PGPASSWORD" -it pg psql -U postgres -d mydb -c "SELECT 1;"
+```
+
+**方式三：`read -s` 先读入密码，再执行(不落盘)**
+
+```bash
+# read -s 从终端读密码且不回显；&& 表示读成功后才继续执行 psql
+read -s -p "PostgreSQL 密码: " PGPASSWORD && echo && PGPASSWORD="$PGPASSWORD" psql -h 127.0.0.1 -p 5432 -U postgres -d mydb -c "SELECT 1;"
+```
+
+### 1.3 `sslmode` 应该写在哪里
+
+下面这种写法是**错的**:
+
+```bash
+# 错误示例：sslmode=require 会被当成数据库名参数，SSL 模式并没有生效
+psql -h 127.0.0.1 -p 5432 -U postgres -d mydb -v ON_ERROR_STOP=1 "sslmode=require" -c "SELECT 1;"
+```
+
+`-v` 是给 psql 设置内部变量，不负责传递连接参数；正确地指定 SSL 模式有两种方式:
+
+```bash
+# 方式一：用 PGSSLMODE 环境变量；require 表示必须加密，但不校验服务端证书
+PGSSLMODE=require psql -h 127.0.0.1 -p 5432 -U postgres -d mydb -c "SELECT 1;"
+
+# 方式二：用 key=value 连接串，把主机、端口、用户、库名、sslmode 一起写进去
+psql "host=127.0.0.1 port=5432 user=postgres dbname=mydb sslmode=require" -v ON_ERROR_STOP=1 -c "SELECT 1;"
+```
+
+如果需要同时校验服务端证书和主机名，应使用 `sslmode=verify-full`，并配置根证书；`require` 只保证链路被加密。
+
+### 1.4 长结果分页：按 `q` 退出分页
+
+查询结果很长时，可以把它交给 `less` 这类分页器；分页器里按 `q` 退出后会恢复进入前的屏幕，看起来结果就“消失”了。`psql -c` 这种 shell 一次性执行默认不经过分页器，所以要自己接管道:
+
+```bash
+# 把查询结果交给 less：-R 保留颜色，-S 长行横向滚动不折行，按 q 退出
+psql -h 127.0.0.1 -p 5432 -U postgres -d mydb -c "SELECT * FROM users LIMIT 1000;" | less -RS
+
+# 如果希望退出分页后内容仍留在屏幕上，再加上 -X
+psql -h 127.0.0.1 -p 5432 -U postgres -d mydb -c "SELECT * FROM users LIMIT 1000;" | less -RSX
+```
+
+交互式 `psql` 也可以自动分页。默认只在输出超过一屏时才分页；设置 `pager always` 后，结果再短也会先进分页器:
+
+```bash
+# 让 psql 使用 less 作为分页器：写入 ~/.bashrc 或 ~/.zshrc 后重开终端
+echo "export PSQL_PAGER='less -RS'" >> ~/.bashrc
+
+# 写入 ~/.psqlrc，让交互式 psql 始终分页；改成 \pset pager on 则只在超出一屏时分页
+echo '\pset pager always' >> ~/.psqlrc
+```
+
+注意:交互式 `psql` 里按 `q` 只是往 SQL 输入区打了个字母，并不是分页器；只有在分页器里按 `q` 才会退出分页。想退出 `psql` 本身要用 `\q`。Windows 下 psql 的配置文件在 `%APPDATA%\postgresql\psqlrc.conf`，使用 Git Bash 时需确保已安装 `less`。
 
 ---
 
@@ -423,6 +533,9 @@ SELECT pg_size_pretty(pg_total_relation_size('users')); -- 需要把 users 换�
 | 场景 | 关键命令 |
 | --- | --- |
 | 连接数据库 | `psql -h 主机 -p 端口 -U 用户 -d 库名` |
+| shell 里查一次 | `psql ... -c "SQL"` 或 `-f 文件.sql` |
+| 自动输入密码 | `~/.pgpass`、`PGPASSWORD`、`read -s` |
+| 长结果分页 | 管道接 `less -RS`，或 `\pset pager always` |
 | 看库、看表、看结构 | `\l`、`\dt`、`\d 表名`、`\du` |
 | 建库、建表、删表 | `CREATE DATABASE`、`CREATE TABLE`、`DROP TABLE ... CASCADE` |
 | 增、删、改、查 | `INSERT`、`DELETE`、`UPDATE`、`SELECT` |
