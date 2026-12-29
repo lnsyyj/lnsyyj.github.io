@@ -1,7 +1,7 @@
 ---
 layout: post
 title: 中文语义相似度模型怎么选：从「你好」与「您好」到 T4 显卡上的 TEI 并发对比
-description: 从中文相似度评测、参数量与显存计算出发，对比 Ollama 常见嵌入模型和 Qwen3 三种尺寸，附 T4 部署与并发压测方法。
+description: 覆盖 Ollama 目录全部 15 个嵌入系列，比较中文相似度、模型尺寸与 T4 部署需求，并附批量评测和 TEI 并发压测方法。
 date: 2026-12-29 00:00:00 +0800
 categories: [技术, 大模型]
 tags: [Embedding, Ollama, TEI, Qwen3, T4, 中文语义, 向量检索, 并发压测]
@@ -127,22 +127,54 @@ flowchart TB
 
 多语言分数不能直接与上表中文 STS 分数比较。这个表也不能证明每个中文业务都由同一个模型获胜。
 
-### （二）Ollama 列表里的其他候选
+### （二）Ollama 目录全部 15 个系列
 
-| 模型 | 主要用途 | T4 上的选用思路 |
-| --- | --- | --- |
-| `qwen3-embedding:0.6b` | 多语言、中文语义与检索 | 先测吞吐和质量，适合做基线 |
-| `qwen3-embedding:4b` | 更高质量的多语言嵌入 | 与 0.6B 对比质量增益和 P95 延迟 |
-| `qwen3-embedding:8b` | 质量优先的候选 | 优先验证量化版质量与运行余量 |
-| `bge-m3` | 多语言，支持稠密、稀疏和多向量检索方案 | 中文检索的实用对照组 |
-| `nomic-embed-text` | 轻量文本嵌入 | 适合作为资源敏感场景的对照，中文需自测 |
-| `mxbai-embed-large` | 英文文本嵌入候选 | 英文资料较多时加入评测 |
-| `embeddinggemma` | Google 的轻量多语言文本嵌入 | 适合加入轻量模型对照组 |
-| `snowflake-arctic-embed2` | 多语言检索候选 | 英文与多语言资料混合时可加入测试 |
+以下逐项覆盖 [Ollama embedding 分类页](https://ollama.com/search?c=embedding) 在 2026 年 12 月 29 日显示的 15 个系列。大小是标签页展示的代表性下载体积，窗口是 Ollama 页面显示的上下文元数据。两者都不能直接当作显存占用或保证可用的输入长度。不同精度、平台和标签的体积可能不同。
+
+| 系列与代表标签 | 下载体积约 | 页面窗口 | 用途与中文选用建议 | T4 运行建议 |
+| --- | --- | --- | --- | --- |
+| [embeddinggemma-biomed](https://ollama.com/library/embeddinggemma-biomed) 740m | 1.3～1.4 GB | 256K | 医学文本与图像专用，普通问候语不应只凭领域名选它 | 权重较小，医学任务另测 |
+| [embeddinggemma-2](https://ollama.com/library/embeddinggemma-2) 270m / 440m / 570m / 740m | 304 MB～1.3 GB | 256K | 多语言与多模态系列，纯文本可先试 270m | 按实际加载的模态测显存 |
+| [laya](https://ollama.com/library/laya) 322m-multilingual / 421m | 658～846 MB | 默认 8K | 决策模型，按给定选项分类或判断，与通用余弦嵌入任务不同 | 按决策接口单独测，排除余弦排名 |
+| [nomic-embed-text](https://ollama.com/library/nomic-embed-text) v1.5 | 274 MB | 2K | 轻量文本模型，英文资料可作基线，中文需验证 | 权重小，适合低成本对照 |
+| [qwen3-embedding](https://ollama.com/library/qwen3-embedding) 0.6b / 4b / 8b | 639 MB / 2.5 GB / 4.7 GB | 32K / 40K / 40K | 多语言中文与检索优先候选，三个尺寸质量和成本不同 | 量化版逐个测，8B 尤其检查余量 |
+| [mxbai-embed-large](https://ollama.com/library/mxbai-embed-large) 335m | 670 MB | 512 | 偏英文检索，中文不作为首选 | 权重较小，适合英文对照 |
+| [bge-m3](https://ollama.com/library/bge-m3) 567m | 1.2 GB | 8K | 多语言中文检索，原模型还支持稀疏和多向量方案 | 优先作为中文基线 |
+| [embeddinggemma](https://ollama.com/library/embeddinggemma) 300m | 622 MB | 2K | Google 轻量多语言文本嵌入，可测短句与检索 | 适合轻量对照 |
+| [nomic-embed-text-v2-moe](https://ollama.com/library/nomic-embed-text-v2-moe) latest | 958 MB | 512 | 多语言混合专家模型，适合短文本检索对照 | 权重较小，实测专家计算和吞吐 |
+| [all-minilm](https://ollama.com/library/all-minilm) 22m / 33m | 46 / 67 MB | 512 | 极轻量句向量，英文基线，中文能力需验证 | 很小，可同时比较 CPU |
+| [snowflake-arctic-embed](https://ollama.com/library/snowflake-arctic-embed) 22m / 33m / 110m / 137m / 335m | 46～669 MB | 512，137m 为 2K | 以英文检索为主，适合测不同尺寸成本 | 权重小，可逐档测试 |
+| [paraphrase-multilingual](https://ollama.com/library/paraphrase-multilingual) 278m | 563 MB | 512 | 多语言改写与句对相似度，短句可作对照 | 权重较小，关注短句排序 |
+| [snowflake-arctic-embed2](https://ollama.com/library/snowflake-arctic-embed2) 568m | 1.2 GB | 8K | 多语言检索，可与 BGE-M3 比较 | 权重较小，长文要测峰值 |
+| [granite-embedding](https://ollama.com/library/granite-embedding) 30m / 278m | 63 / 563 MB | 512 | 30m 为英文，278m 支持包括中文的多语言 | 轻量部署，中文选 278m 测 |
+| [bge-large](https://ollama.com/library/bge-large) 335m | 671 MB | 512 | 当前默认标签为英文 v1.5，中文不要仅凭 BGE 名称选它 | 作为英文检索对照 |
+
+这里的 T4 建议按权重规模和用途给出，尚未逐一实测。目录中的标签还有 FP16、BF16、量化和平台变体，它们通常是同一模型的不同存储形式。比较时应固定具体标签与版本。完整变体可在各系列页面的 Tags 中查看。
+
+几个容易混淆的地方值得单独说明。
+
+- **EmbeddingGemma 2** 的模型说明给出 8K 上下文，Ollama 标签页却显示 256K。应以具体模型说明、实际分词与服务行为核对可用长度。其上游描述覆盖文本、图像、视频和音频，Ollama 标签页标注的输入能力随版本而异。跨模态测试需要按所用版本支持的接口和输入格式单独验证。
+- **Biomed** 针对医学文本和图像。它的领域优势需要领域数据验证，不能把医疗图像能力当成中文日常问候语的优势。
+- **Laya** 的官方示例使用 `/v1/systemone` 提交状态文本与问题，返回选项判断。不要把它的决策概率填进余弦相似度排行榜。
+- **BGE-M3** 的稀疏和多向量能力需要相应实现。普通 Ollama 嵌入接口返回稠密向量，混合检索需另外确认后端支持。
+- **Nomic v2 MoE** 共有约 475M 参数，每次推理约激活 305M。MoE 指模型按输入选择部分专家计算。全部专家权重仍会影响存储和显存，估算时需要考虑总参数量。
+- **TEI** 支持范围与 Ollama 不完全相同。不能把 Ollama 标签直接交给 TEI，也不能假设新出的多模态模型、决策模型都可由 TEI 加载。以 TEI 支持列表和具体版本验证。
 
 BGE-M3 原模型支持多种检索输出。Ollama 的普通嵌入接口返回稠密向量，不能因此认为该接口会同时返回稀疏权重和多向量结果。需要混合检索时，应另选能提供相应输出的实现。
 
-### （三）用业务数据验证排名
+### （三）其他公开成绩怎样看
+
+不同团队公布的评测数据集和版本可能不同。下面保留各自的口径，不合并成一张总榜。
+
+| 来源与口径 | 模型 | 指标 |
+| --- | --- | --- |
+| [Nomic 模型卡](https://huggingface.co/nomic-ai/nomic-embed-text-v2-moe)，BEIR / MIRACL | Nomic Embed v2 MoE | 52.86 / 65.80 |
+| 同一模型卡同一表 | BGE-M3 | 48.80 / 69.20 |
+| [EmbeddingGemma 2 的 Ollama 说明](https://ollama.com/library/embeddinggemma-2)，多语言 MTEB v2 任务平均 | EmbeddingGemma 2 / 1 | 61.36 / 61.15 |
+
+BEIR 和 MIRACL 是检索评测集合，分数不能与前面的中文 STS 混排。EmbeddingGemma 2 的说明标注使用全精度检查点。其结果也不能直接视为本机 Ollama 标签的实测分数。其他系列没有在本文找到与前述 Qwen 中文 STS 表完全一致的公开分数，下面提供统一样本的本地比较方法。
+
+### （四）用业务数据验证排名
 
 准备至少几十到几百组真实问题，给每个问题标注能回答它的文档，再加入措辞相似但答案不同的干扰项。按查询划分调参集和留出集，避免用同一批样本反复调阈值。
 
@@ -171,6 +203,8 @@ Ollama 官方标签页列出的 Qwen3 常用下载体积约为 639 MB、2.5 GB�
 ## 五、TEI 如何处理并发
 
 TEI 全称 Text Embeddings Inference，是提供文本向量接口的服务程序。它可以把短时间到达的请求组合成一批计算，这叫动态批处理。就像食堂一次端出多份餐盘，批量能提高设备利用率，等待和长文本也可能拖慢尾部延迟。
+
+TEI 官方仓库明确列出 Qwen3-Embedding 三种尺寸，也列出 Nomic、BERT、XLM-RoBERTa、MPNet 等架构。BGE-M3 的原模型基于 XLM-RoBERTa，可作为兼容性验证对象。其他系列应先核对 Hugging Face 权重架构、池化配置和所用 TEI 版本。特别是 EmbeddingGemma 2、Biomed、Laya，不能仅因 Ollama 分类为 embedding 就认为 TEI 能直接运行。
 
 ```mermaid
 sequenceDiagram
@@ -252,7 +286,7 @@ ollama ps # 查看已加载模型及处理器分配
 
 ## 七、自己测「你好」与「您好」
 
-下面的 Python 3 程序只使用标准库，可以同时调用 Ollama 或 TEI。比较模式输出真实余弦分数和排序，压测模式用固定并发发送单条文本。它不预设任何模型的分数。将代码保存为 `embedding_compare.py`，在安装 Python 3 的终端运行。
+下面的 Python 3 程序只使用标准库，可以同时调用 Ollama 或 TEI。比较模式输出真实余弦分数和排序，压测模式用固定并发发送单条文本。它不预设任何模型的分数。仓库已附带 `tools/embedding_compare.py`，也可以将代码保存为 `embedding_compare.py`，在安装 Python 3 的终端运行。
 
 ```python
 import argparse  # 读取命令行参数
@@ -363,6 +397,149 @@ python3 embedding_compare.py --backend tei # 比较当前 TEI 服务中的模型
 ```
 
 观察「您好」是否排在前面，也看看模型是否把寒暄关系当作同义。少量例子只能帮助理解分数，无法证明模型在真实数据上更准确。做去重时尤其要加入否定、数字变化和语序变化的样本。
+
+### （一）批量比较目录中的文本模型
+
+仓库附带 `tools/embedding_catalog_compare.py`。脚本按相同的中文句对逐个调用 Ollama，输出 CSV 表格，包含「你好／您好」余弦分数、向量维度和 Spearman 排名相关系数。Spearman 越接近 1，表示模型对这些句对的排序越接近人工标签。人工示例只有 12 对，适合检查流程，正式选型应换成独立标注的业务样本。
+
+脚本默认列出目录中可尝试文本嵌入的代表尺寸，跳过 Laya 的决策输出。多模态模型也只测文本能力。部分标签或接口可能随 Ollama 版本变化，失败会写入 CSV 的 error 行。默认不会下载模型，`--pull` 才会调用本机 Ollama 下载。全量模型会占用较多磁盘空间，建议先挑选几款。脚本设置请求结束后释放模型，适合在独立实验实例上运行，避免影响其他请求。
+
+```bash
+python3 tools/embedding_catalog_compare.py --pull --models qwen3-embedding:0.6b qwen3-embedding:4b bge-m3 > results.csv # 下载并比较三款模型
+python3 tools/embedding_catalog_compare.py > results-all.csv # 比较已下载的目录模型并记录失败项
+```
+
+使用 `--pull` 的下载目标由 Ollama CLI 的服务配置决定。使用远程地址时需让 CLI 和 `--url` 指向同一实例。不同模型的余弦绝对值没有统一刻度，优先观察各模型在同一标注集上的排序相关性。
+
+### （二）Laya 如何单独比较
+
+Laya 按给定问题输出决策结果。下面按官方接口判断一句话是否包含问候，不能把返回概率当作两句话的余弦分数。
+
+```bash
+ollama pull laya # 下载决策模型
+curl -fsS http://127.0.0.1:11434/v1/systemone -H 'Content-Type: application/json' -d '{"model":"laya","state":"您好","questions":{"greeting":{"type":"noul","instructions":"Does the text contain a greeting?","criteria":{"true":"The text contains a greeting.","false":"The text does not contain a greeting."}}}}' # 请求问候语判断
+```
+
+完整脚本如下。句对按原文编码，得到的是对称相似度的起点结果。部分模型对检索任务要求专用前缀或查询说明，正式评测时应按模型说明配置。```python
+import argparse  # 读取命令行参数
+import csv  # 输出可用表格软件打开的结果
+import json  # 处理接口数据
+import math  # 计算向量长度
+import subprocess  # 按需调用 Ollama 下载模型
+import sys  # 输出诊断信息
+import urllib.request  # 调用本地嵌入接口
+
+MODELS = [  # 覆盖目录中可用于文本嵌入的代表尺寸
+    "embeddinggemma-biomed:740m",  # 医学模型的文本输入
+    "embeddinggemma-2:270m",  # 纯文本轻量版
+    "embeddinggemma-2:440m",  # 带视觉组件的版本
+    "embeddinggemma-2:570m",  # 带音频组件的版本
+    "embeddinggemma-2:740m",  # 完整模态版本
+    "nomic-embed-text:v1.5",  # 旧版轻量文本模型
+    "qwen3-embedding:0.6b",  # Qwen 轻量版
+    "qwen3-embedding:4b",  # Qwen 中等尺寸
+    "qwen3-embedding:8b",  # Qwen 大尺寸
+    "mxbai-embed-large:335m",  # 英文检索模型
+    "bge-m3:567m",  # 多语言模型
+    "embeddinggemma:300m",  # Google 文本模型
+    "nomic-embed-text-v2-moe",  # 多语言混合专家模型
+    "all-minilm:22m",  # MiniLM 小尺寸
+    "all-minilm:33m",  # MiniLM 大尺寸
+    "snowflake-arctic-embed:22m",  # Arctic 22M
+    "snowflake-arctic-embed:33m",  # Arctic 33M
+    "snowflake-arctic-embed:110m",  # Arctic 110M
+    "snowflake-arctic-embed:137m",  # Arctic 137M
+    "snowflake-arctic-embed:335m",  # Arctic 335M
+    "paraphrase-multilingual:278m",  # 多语言改写模型
+    "snowflake-arctic-embed2:568m",  # Arctic 第二代
+    "granite-embedding:30m",  # 英文小模型
+    "granite-embedding:278m",  # 多语言模型
+    "bge-large:335m",  # 默认英文版本
+]  # 结束模型列表
+
+PAIRS = [  # 人工示例标签从 0 到 4，越大越接近
+    ("你好", "您好", 4),  # 礼貌程度不同的问候
+    ("你好", "早上好", 3),  # 带时间信息的问候
+    ("你好", "今天下雨了", 0),  # 不相关句子
+    ("你好", "你吃饭了吗", 1),  # 可能用于寒暄
+    ("订单已付款", "订单已经支付", 4),  # 支付状态同义
+    ("订单已付款", "订单未付款", 0),  # 否定改变状态
+    ("退款什么时候到账", "退款多久能收到", 4),  # 同一退款问题
+    ("退款什么时候到账", "如何修改收货地址", 0),  # 不同问题
+    ("明天上午开会", "会议安排在明天上午", 4),  # 同一时间和事件
+    ("明天上午开会", "明天下午开会", 2),  # 时间不同
+    ("请关闭空调", "麻烦把空调关掉", 4),  # 同一请求
+    ("请关闭空调", "请打开空调", 1),  # 动作相反
+]  # 结束句对列表
+
+
+def ranks(values):  # 将数值转换为名次并处理并列
+    order = sorted(range(len(values)), key=values.__getitem__)  # 按值从小到大排序
+    result = [0.0] * len(values)  # 为每个原始位置准备名次
+    start = 0  # 指向当前并列组的起点
+    while start < len(order):  # 遍历所有名次
+        end = start + 1  # 从下一位置寻找并列项
+        while end < len(order) and values[order[end]] == values[order[start]]:  # 查找相同数值
+            end += 1  # 扩大并列组
+        rank = (start + 1 + end) / 2  # 使用并列名次的平均值
+        for index in order[start:end]:  # 遍历并列组
+            result[index] = rank  # 写回原始位置
+        start = end  # 移到下一组
+    return result  # 返回名次数组
+
+
+def correlation(a, b):  # 计算两个名次数组的相关系数
+    mean_a, mean_b = sum(a) / len(a), sum(b) / len(b)  # 计算平均名次
+    numerator = sum((x - mean_a) * (y - mean_b) for x, y in zip(a, b))  # 计算协同变化
+    denominator = math.sqrt(sum((x - mean_a) ** 2 for x in a) * sum((y - mean_b) ** 2 for y in b))  # 计算归一化系数
+    return numerator / denominator if denominator else None  # 常量序列没有相关系数
+
+
+def cosine(a, b):  # 计算两个向量的余弦相似度
+    if len(a) != len(b):  # 确认向量维度相同
+        raise ValueError("dimension mismatch")  # 拒绝不匹配的向量
+    length = math.sqrt(sum(x * x for x in a) * sum(y * y for y in b))  # 计算长度乘积
+    if not length:  # 检查是否有零向量
+        raise ValueError("zero vector")  # 零向量不能计算余弦
+    return sum(x * y for x, y in zip(a, b)) / length  # 返回相似度
+
+
+def evaluate(model, url):  # 对单个模型运行同一组中文句对
+    texts = list(dict.fromkeys(text for a, b, _ in PAIRS for text in (a, b)))  # 去重并保留文本顺序
+    payload = json.dumps({"model": model, "input": texts, "truncate": False, "keep_alive": 0}, ensure_ascii=False).encode("utf-8")  # 构造批量请求并在结束后释放模型
+    request = urllib.request.Request(url + "/api/embed", data=payload, headers={"Content-Type": "application/json"})  # 创建接口请求
+    with urllib.request.urlopen(request, timeout=600) as response:  # 等待模型加载与计算
+        vectors = json.load(response)["embeddings"]  # 读取每条文本的向量
+    if len(vectors) != len(texts):  # 确认返回数量正确
+        raise ValueError("embedding count mismatch")  # 避免错配文本
+    lookup = dict(zip(texts, vectors))  # 建立文本到向量的映射
+    scores = [cosine(lookup[a], lookup[b]) for a, b, _ in PAIRS]  # 计算各句对分数
+    labels = [label for _, _, label in PAIRS]  # 提取人工标签
+    rho = correlation(ranks(scores), ranks(labels))  # 计算 Spearman 排名相关系数
+    return len(vectors[0]), rho, scores[0]  # 返回维度、相关系数和问候语分数
+
+
+def main():  # 解析参数并逐个评测模型
+    parser = argparse.ArgumentParser()  # 创建参数解析器
+    parser.add_argument("--url", default="http://127.0.0.1:11434")  # 设置 Ollama 地址
+    parser.add_argument("--models", nargs="+", default=MODELS)  # 允许只选择部分模型
+    parser.add_argument("--pull", action="store_true")  # 显式启用下载
+    args = parser.parse_args()  # 读取命令行参数
+    writer = csv.writer(sys.stdout)  # 将结果写到标准输出
+    writer.writerow(["model", "status", "dimension", "spearman", "hello_ninhao", "detail"])  # 输出表头
+    for model in args.models:  # 逐个加载模型以减少显存竞争
+        try:  # 单个模型失败时继续评测其余模型
+            if args.pull:  # 仅在用户指定时下载
+                subprocess.run(["ollama", "pull", model], check=True, stdout=sys.stderr)  # 下载指定模型
+            dim, rho, hello = evaluate(model, args.url.rstrip("/"))  # 运行中文句对评测
+            writer.writerow([model, "ok", dim, "" if rho is None else round(rho, 4), round(hello, 4), ""])  # 输出评测结果
+        except (OSError, ValueError, KeyError, TypeError, IndexError, subprocess.CalledProcessError) as exc:  # 捕获下载或接口异常
+            writer.writerow([model, "error", "", "", "", str(exc)])  # 保留错误供排查
+
+
+if __name__ == "__main__":  # 仅在直接运行时执行
+    main()  # 启动评测
+```
 
 ## 八、测量 T4 的并发吞吐
 
